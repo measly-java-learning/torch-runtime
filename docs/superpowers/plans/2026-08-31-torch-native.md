@@ -834,13 +834,6 @@ jobs:
             "${TORCH_NATIVE_BUILDER_IMAGE}" \
             /bin/bash build.sh ${{ steps.version.outputs.libtorchVersion }} cpu cxx11 x86_64
 
-      - name: Verify the glibc floor of the compiled shim
-        run: |
-          docker run --rm \
-            -v ${{ github.workspace }}:/workspace \
-            "${TORCH_NATIVE_BUILDER_IMAGE}" \
-            /bin/bash -c "ldd --version | head -1"
-
       - name: Set up JDK 17
         uses: actions/setup-java@v5.6.0
         with:
@@ -907,13 +900,6 @@ jobs:
             -w /workspace/torch-native/djl-src/engines/pytorch/pytorch-native \
             "${TORCH_NATIVE_BUILDER_IMAGE}" \
             /bin/bash build.sh ${{ inputs.libtorchVersion }} cpu cxx11 x86_64
-
-      - name: Verify the glibc floor of the compiled shim
-        run: |
-          docker run --rm \
-            -v ${{ github.workspace }}:/workspace \
-            "${TORCH_NATIVE_BUILDER_IMAGE}" \
-            /bin/bash -c "ldd --version | head -1"
 
       - name: Set up JDK 17
         uses: actions/setup-java@v5.6.0
