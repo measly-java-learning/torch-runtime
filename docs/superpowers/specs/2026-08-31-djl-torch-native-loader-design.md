@@ -84,14 +84,21 @@ torch-provisioner/     — Java module, installs native-build output into
   `djlEngineGitRef`, `cxx11Abi`, `classifier`. This is the forward-compat
   anchor described below — not consumed by anything in this milestone,
   but the contract a future AOTInductor wrapper build will rely on.
+- Published to Maven Central as its own artifact (e.g.
+  `org.measly.torch:torch-native:{libtorchVersion}-{ourVersion}`, platform
+  classifier per DJL's own convention), so `torch-provisioner` — and CI —
+  resolve it as a normal dependency rather than requiring a local native
+  build on every machine. A local build remains available for
+  development and for producing new versions to publish.
 
 ### `torch-provisioner` (Java)
 
 - Depends only on `ai.djl:api` and `ai.djl.pytorch:pytorch-engine`.
 - `TorchProvisioner.ensureInstalled()`:
-  - Copies `torch-native`'s output directory into DJL's real cache path
-    (`~/.djl.ai/pytorch/{version}-{flavor}-{classifier}/`), matching the
-    exact layout stock `LibUtils` scans for.
+  - Resolves the published `torch-native` artifact (or a local build
+    output directory, for development) and copies its contents into DJL's
+    real cache path (`~/.djl.ai/pytorch/{version}-{flavor}-{classifier}/`),
+    matching the exact layout stock `LibUtils` scans for.
   - Idempotent: if the target cache dir already contains a matching
     version, does nothing.
   - Must be called explicitly by the application before the first
@@ -106,9 +113,12 @@ torch-provisioner/     — Java module, installs native-build output into
 ## Data Flow
 
 1. **Build time**: `torch-native` compiles `libdjl_torch.so` for the pinned
-   libtorch version/classifier; writes output + metadata to its build dir.
-2. **App/test startup**: `torch-provisioner` reads `torch-native`'s output
-   and populates DJL's cache dir if not already present for this version.
+   libtorch version/classifier; writes output + metadata to its build dir,
+   and is published to Maven Central as its own versioned, classified
+   artifact.
+2. **App/test startup**: `torch-provisioner` resolves the published
+   `torch-native` artifact (or a local build during development) and
+   populates DJL's cache dir if not already present for this version.
 3. **Runtime**: application calls `Engine.getEngine("PyTorch")`. Stock
    `LibUtils` scans the cache dir, finds everything, loads native libraries
    in DJL's built-in order, never touches the network.
@@ -174,6 +184,7 @@ the application only ever talks to DJL's own `PtEngine`/`Criteria`/
 - Exact DJL git ref / release to pin `torch-native`'s vendored C++ source
   against, and which target libtorch CPU version to build for first —
   to be decided when implementation starts.
-- Whether `torch-native`'s build output should ever be published as an
-  artifact (for reuse across machines/CI) or remain a local build-time
-  step only.
+- Maven Central group/artifact coordinates and versioning scheme for
+  `torch-native` (e.g. how the published version encodes both the
+  libtorch version and our own build revision), and the release process
+  (manual vs. CI-triggered) — to be decided when implementation starts.
