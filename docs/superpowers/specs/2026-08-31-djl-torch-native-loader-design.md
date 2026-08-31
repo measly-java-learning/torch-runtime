@@ -85,12 +85,14 @@ torch-provisioner/     — Java module, installs native-build output into
   `djlEngineGitRef`, `cxx11Abi`, `classifier`. This is the forward-compat
   anchor described below — not consumed by anything in this milestone,
   but the contract a future AOTInductor wrapper build will rely on.
-- Published to Maven Central as its own artifact (e.g.
-  `org.measly.torch:torch-native:{libtorchVersion}-{ourVersion}`, platform
-  classifier per DJL's own convention), so `torch-provisioner` — and CI —
-  resolve it as a normal dependency rather than requiring a local native
-  build on every machine. A local build remains available for
-  development and for producing new versions to publish.
+- Published to Maven Central as `org.measly:torch-native`, using DJL's own
+  `pytorch-jni` versioning scheme: `{libtorchVersion}-{djlVersion}` (e.g.
+  `2.12.0-0.36.0`), with a platform classifier per DJL's own convention.
+  `org.measly` is already an established group for this project's other
+  DJL-engine builds. `torch-provisioner` — and CI — resolve this as a
+  normal dependency rather than requiring a local native build on every
+  machine. A local build remains available for development and for
+  producing new versions to publish.
 
 ### `torch-provisioner` (Java)
 
@@ -185,8 +187,7 @@ the application only ever talks to DJL's own `PtEngine`/`Criteria`/
 - `torch-native`'s vendored C++ source is pinned to the DJL `0.36.0` git
   ref, matching the `ai.djl.pytorch:pytorch-engine:0.36.0` API this
   project depends on. Which target libtorch CPU version to build against
-  first is still to be decided when implementation starts.
-- Maven Central group/artifact coordinates and versioning scheme for
-  `torch-native` (e.g. how the published version encodes both the
-  libtorch version and our own build revision), and the release process
-  (manual vs. CI-triggered) — to be decided when implementation starts.
+  first (populating the `{libtorchVersion}` half of the published
+  coordinate) is still to be decided when implementation starts.
+- Release process for `torch-native` (manual vs. CI-triggered) — to be
+  decided when implementation starts.
