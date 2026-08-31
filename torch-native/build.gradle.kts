@@ -1,4 +1,5 @@
 import java.net.URI
+import java.io.ByteArrayOutputStream
 
 plugins {
     `java-library`
@@ -108,8 +109,76 @@ val buildNativeLib by tasks.registering(Exec::class) {
     outputs.dir(pytorchNativeDir.dir("libtorch"))
 }
 
+val nativeDistDir = layout.buildDirectory.dir("native-dist")
+val nativeLibTargetPath = "pytorch/cpu/$nativeClassifier"
+
+val collectNativeLibs by tasks.registering(Copy::class) {
+    dependsOn(buildNativeLib)
+    from(pytorchNativeDir.dir("libtorch/lib")) {
+        include("libc10.*", "libgomp*", "libtorch_cpu.*", "libtorch.*")
+        into(nativeLibTargetPath)
+    }
+    from(pytorchNativeDir.dir("build")) {
+        include("libdjl_torch.so")
+        rename("libdjl_torch.so", "$djlVersion-libdjl_torch.so")
+        into(nativeLibTargetPath)
+    }
+    into(nativeDistDir)
+}
+
+val generatePytorchProperties by tasks.registering {
+    dependsOn(collectNativeLibs)
+    val outputFile = nativeDistDir.get().file("native/lib/pytorch.properties").asFile
+    val libDir = nativeDistDir.get().dir(nativeLibTargetPath).asFile
+    val version = libtorchVersion
+    val classifier = nativeClassifier
+    outputs.file(outputFile)
+    doLast {
+        val libraries = libDir.listFiles()!!.map { it.name }.sorted().joinToString(",")
+        outputFile.parentFile.mkdirs()
+        outputFile.writeText(
+            "version=$version\nflavor=cpu\nclassifier=$classifier\nlibraries=$libraries\n"
+        )
+    }
+}
+
+val generateTorchNativeMetadata by tasks.registering {
+    dependsOn(collectNativeLibs)
+    val outputFile = nativeDistDir.get().file("torch-native-metadata.properties").asFile
+    val version = libtorchVersion
+    val djlRef = djlVersion
+    val classifier = nativeClassifier
+    outputs.file(outputFile)
+    doLast {
+        // Record the actual glibc of the machine that ran buildNativeLib, not an assumed
+        // value — this is 2.28 for the CI container (Task 8) but will reflect whatever a
+        // local dev build's own workstation has, since local builds are never published.
+        val lddOutput = ByteArrayOutputStream()
+        val lddProc = ProcessBuilder("ldd", "--version").start()
+        lddProc.inputStream.use { it.copyTo(lddOutput) }
+        lddProc.waitFor()
+        val glibcFloor =
+            Regex("""(\d+\.\d+)""").find(lddOutput.toString().lines().first())?.value
+                ?: throw GradleException("Could not parse glibc version from: $lddOutput")
+
+        outputFile.parentFile.mkdirs()
+        outputFile.writeText(
+            "libtorchVersion=$version\n" +
+                "djlEngineGitRef=v$djlRef\n" +
+                "cxx11Abi=true\n" +
+                "classifier=$classifier\n" +
+                "glibcFloor=$glibcFloor\n"
+        )
+    }
+}
+
 java {
     toolchain {
         languageVersion = JavaLanguageVersion.of(17)
     }
+}
+
+tasks.named<ProcessResources>("processResources") {
+    dependsOn(generatePytorchProperties, generateTorchNativeMetadata)
+    from(nativeDistDir)
 }
