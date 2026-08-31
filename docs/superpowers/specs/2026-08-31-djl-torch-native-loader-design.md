@@ -68,7 +68,8 @@ torch-provisioner/     — Java module, installs native-build output into
 ### `torch-native`
 
 - Vendors DJL's `engines/pytorch/pytorch-engine` native C++ source
-  (`djl_torch`), pinned to a specific DJL git ref (git submodule).
+  (`djl_torch`), pinned to the `0.36.0` git ref (git submodule) — matching
+  the `ai.djl.pytorch:pytorch-engine:0.36.0` API this project depends on.
 - Gradle task locates or downloads the target CPU libtorch distribution:
   - `PYTORCH_LIBRARY_PATH` env var, if set, points at a local libtorch
     install (skip download).
@@ -181,9 +182,10 @@ the application only ever talks to DJL's own `PtEngine`/`Criteria`/
 
 ## Open Questions / Follow-ups (not blocking this milestone)
 
-- Exact DJL git ref / release to pin `torch-native`'s vendored C++ source
-  against, and which target libtorch CPU version to build for first —
-  to be decided when implementation starts.
+- `torch-native`'s vendored C++ source is pinned to the DJL `0.36.0` git
+  ref, matching the `ai.djl.pytorch:pytorch-engine:0.36.0` API this
+  project depends on. Which target libtorch CPU version to build against
+  first is still to be decided when implementation starts.
 - Maven Central group/artifact coordinates and versioning scheme for
   `torch-native` (e.g. how the published version encodes both the
   libtorch version and our own build revision), and the release process
