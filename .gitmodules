@@ -1,0 +1,3 @@
+[submodule "torch-native/djl-src"]
+	path = torch-native/djl-src
+	url = https://github.com/deepjavalibrary/djl.git
