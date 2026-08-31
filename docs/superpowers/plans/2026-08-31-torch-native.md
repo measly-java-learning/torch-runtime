@@ -193,12 +193,14 @@ git commit -m "Vendor DJL v0.36.0 as a submodule for the native build"
 
 **Interfaces:**
 - Consumes: `torch-native/djl-src/engines/pytorch/pytorch-native/build.sh` (Task 2).
-- Produces: Gradle task `buildNativeLib`, and on disk (after running it):
+- Produces: Gradle tasks `fetchLibtorchZip`, `extractLibtorchZip`, `buildNativeLib`, and on disk (after running `buildNativeLib`):
   - `torch-native/djl-src/engines/pytorch/pytorch-native/build/libdjl_torch.so`
   - `torch-native/djl-src/engines/pytorch/pytorch-native/libtorch/lib/{libc10.so,libgomp*,libtorch_cpu.so,libtorch.so}`
   These paths are consumed by Task 4's `collectNativeLibs`.
 
-- [ ] **Step 1: Add the native-build task**
+**Why not just let `build.sh` download libtorch itself?** It does — but by streaming `curl ... | jar xv` straight into `libtorch/` with no intermediate file, so nothing is cached once that directory is removed (a fresh submodule checkout, a `git clean`, a fresh CI container). Given how often this build will run locally while iterating, this task adds its own persistent, two-layer cache in front of `build.sh`: a zip cache under Gradle's user home (survives across checkouts) and an extracted-directory reuse matching `build.sh`'s own `if [[ ! -d "libtorch" ]]` check (so once one task run has extracted it, `build.sh` itself skips downloading on every later run in the same checkout too).
+
+- [ ] **Step 1: Add the download-cache, extraction, and native-build tasks**
 
 Add to `torch-native/build.gradle.kts` (above the `java` block):
 
@@ -210,13 +212,61 @@ val nativeClassifier = "linux-x86_64"
 val djlSrcDir = layout.projectDirectory.dir("djl-src")
 val pytorchNativeDir = djlSrcDir.dir("engines/pytorch/pytorch-native")
 
+// Persistent cache, outside build/ so it survives `./gradlew clean` and fresh checkouts.
+val libtorchZipCacheDir = File(gradle.gradleUserHomeDir, "caches/torch-native/libtorch-zips")
+val libtorchZipFileName = "libtorch-cxx11-abi-shared-with-deps-$libtorchVersion-cpu.zip"
+
+val fetchLibtorchZip by tasks.registering {
+    val cachedZip = File(libtorchZipCacheDir, libtorchZipFileName)
+    val overridePath = project.findProperty("libtorchZipPath") as String?
+    outputs.file(cachedZip)
+    doLast {
+        if (cachedZip.exists()) {
+            logger.lifecycle("Using cached libtorch zip: $cachedZip")
+            return@doLast
+        }
+        cachedZip.parentFile.mkdirs()
+        if (overridePath != null) {
+            logger.lifecycle("Using locally sourced libtorch zip: $overridePath")
+            File(overridePath).copyTo(cachedZip)
+        } else {
+            val url =
+                "https://download.pytorch.org/libtorch/cpu/libtorch-cxx11-abi-shared-with-deps-" +
+                    "$libtorchVersion%2Bcpu.zip"
+            logger.lifecycle("Downloading $url to $cachedZip")
+            java.net.URI(url).toURL().openStream().use { input ->
+                cachedZip.outputStream().use { output -> input.copyTo(output) }
+            }
+        }
+    }
+}
+
+val extractLibtorchZip by tasks.registering {
+    dependsOn(fetchLibtorchZip)
+    val libtorchDir = pytorchNativeDir.dir("libtorch").asFile
+    outputs.dir(libtorchDir)
+    doLast {
+        if (libtorchDir.exists()) {
+            logger.lifecycle("libtorch already extracted at $libtorchDir, skipping")
+            return@doLast
+        }
+        copy {
+            from(zipTree(File(libtorchZipCacheDir, libtorchZipFileName)))
+            into(pytorchNativeDir)
+        }
+    }
+}
+
 val buildNativeLib by tasks.registering(Exec::class) {
+    dependsOn(extractLibtorchZip)
     workingDir = pytorchNativeDir.asFile
     commandLine("bash", "build.sh", libtorchVersion, "cpu", "cxx11", "x86_64")
     outputs.dir(pytorchNativeDir.dir("build"))
     outputs.dir(pytorchNativeDir.dir("libtorch"))
 }
 ```
+
+To reuse a libtorch zip you already have on disk instead of downloading (e.g. one fetched by a previous, since-cleaned build, or shared from a teammate) pass `-PlibtorchZipPath=/path/to/your.zip` — `fetchLibtorchZip` copies it into the cache in place of downloading, and every later run (with or without the flag) reuses that cached copy.
 
 - [ ] **Step 2: Verify native build prerequisites are already installed**
 
@@ -235,18 +285,23 @@ Expected: prints the `JAVA_HOME` path, then `javac matches JAVA_HOME`. If they d
 - [ ] **Step 3: Run the native build**
 
 Run: `./gradlew :torch-native:buildNativeLib -PlibtorchVersion=2.12.0`
-Expected: `BUILD SUCCESSFUL`. This downloads libtorch 2.12.0 CPU (~200MB) and compiles `libdjl_torch.so`; expect several minutes.
+Expected: `BUILD SUCCESSFUL`. On this first run, `fetchLibtorchZip` downloads libtorch 2.12.0 CPU (~200MB) into the Gradle user home cache; expect several minutes total.
 
 - [ ] **Step 4: Verify the expected output files exist**
 
 Run: `ls torch-native/djl-src/engines/pytorch/pytorch-native/build/libdjl_torch.so torch-native/djl-src/engines/pytorch/pytorch-native/libtorch/lib/libtorch_cpu.so`
 Expected: both print with no error.
 
-- [ ] **Step 5: Commit**
+- [ ] **Step 5: Verify the zip cache is actually reused on a clean re-run**
+
+Run: `rm -rf torch-native/djl-src/engines/pytorch/pytorch-native/build torch-native/djl-src/engines/pytorch/pytorch-native/libtorch && ./gradlew :torch-native:buildNativeLib -PlibtorchVersion=2.12.0`
+Expected: `BUILD SUCCESSFUL`, and the `fetchLibtorchZip` log line reads `Using cached libtorch zip: ...` rather than `Downloading ...` — this run should take well under a minute to reach the CMake build step, since no ~200MB download happens.
+
+- [ ] **Step 6: Commit**
 
 ```bash
 git add torch-native/build.gradle.kts
-git commit -m "Add buildNativeLib task compiling libdjl_torch.so via DJL's build.sh"
+git commit -m "Add cached libtorch fetch + buildNativeLib task via DJL's build.sh"
 ```
 
 (Do not commit the native build outputs themselves — `djl-src/engines/pytorch/pytorch-native/build/` and `libtorch/` are build artifacts. Confirm `.gitignore` excludes them; if not, add `torch-native/djl-src/engines/pytorch/pytorch-native/build/` and `torch-native/djl-src/engines/pytorch/pytorch-native/libtorch/` to the root `.gitignore` and commit that.)

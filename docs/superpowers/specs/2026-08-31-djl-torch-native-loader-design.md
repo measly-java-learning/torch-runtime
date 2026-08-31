@@ -105,11 +105,24 @@ torch-native/          — native build + jar packaging (published artifact)
 - Build step shells out to DJL's own, already-working
   `engines/pytorch/pytorch-native/build.sh {libtorchVersion} cpu cxx11 x86_64`
   script (vendored via the submodule) rather than reimplementing the
-  CMake/download orchestration ourselves. That script downloads the target
-  CPU libtorch distribution from PyTorch's official release URL
-  (`https://download.pytorch.org/libtorch/cpu/libtorch-cxx11-abi-shared-with-deps-{version}%2Bcpu.zip`),
-  generates JNI headers from `PyTorchLibrary.java`, and CMake-builds
-  `libdjl_torch.so` against it with the matching CXX11 ABI.
+  CMake orchestration ourselves. That script generates JNI headers from
+  `PyTorchLibrary.java` and CMake-builds `libdjl_torch.so` against
+  whatever is already extracted at `libtorch/` in its working directory,
+  skipping its own download step if that directory already exists.
+- Because `build.sh` streams its download straight into extraction
+  (`curl ... | jar xv`, no intermediate file), and this build is expected
+  to run frequently during local development, `torch-native` fronts it
+  with its own two-layer cache rather than relying on `build.sh`'s
+  directory-reuse alone (which only helps within a single, un-cleaned
+  checkout): a persistent zip cache under Gradle's user home
+  (`$GRADLE_USER_HOME/caches/torch-native/libtorch-zips/`, survives
+  `clean` and fresh checkouts) is fetched once from PyTorch's official
+  release URL
+  (`https://download.pytorch.org/libtorch/cpu/libtorch-cxx11-abi-shared-with-deps-{version}%2Bcpu.zip`)
+  or copied from a `-PlibtorchZipPath=` override for a zip already on
+  disk, then extracted into `build.sh`'s expected `libtorch/` location —
+  at which point `build.sh` sees that directory already populated and
+  skips its own download entirely.
 - Packaging step assembles a jar laid out exactly like DJL's own
   `pytorch-native-cpu-*` jars:
   - `native/lib/pytorch.properties` — manifest with `version`, `flavor`,
