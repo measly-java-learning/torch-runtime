@@ -137,10 +137,15 @@ torch-native/          — native build + jar packaging (published artifact)
   described below — not consumed by anything in this milestone, but the
   contract a future AOTInductor wrapper build will rely on.
 - Published to Maven Central as `org.measly:torch-native`, using DJL's own
-  `pytorch-jni` versioning scheme: `{libtorchVersion}-{djlVersion}` (e.g.
-  `2.12.0-0.36.0`), with a platform classifier per DJL's own convention
-  (`linux-x86_64`). `org.measly` is already an established group for this
-  project's other DJL-engine builds. Consuming applications add it as a
+  `pytorch-jni` versioning scheme as a base: `{libtorchVersion}-{djlVersion}`
+  (e.g. `2.12.0-0.36.0`), extended with a release-attempt suffix (see
+  "Resolved Decisions" below). No platform classifier is used yet — the
+  jar is unclassified, since only `linux-x86_64` is supported; adding a
+  second platform later will need a classifier to avoid that build
+  overwriting this one's coordinate, noted here as a real gap rather than
+  something already handled. `org.measly` is already an established group
+  for this project's other DJL-engine builds. Consuming applications add
+  it as a
   normal runtime dependency alongside `ai.djl:api` and
   `ai.djl.pytorch:pytorch-engine` — no other wiring required. A local build
   remains available for development and testing, but **only the CI build
@@ -206,9 +211,10 @@ change each time:
   constant. Each build produces one version; there is no requirement to
   build or publish multiple versions in the same CI/publish run.
 - Because the Maven coordinate already encodes the libtorch version
-  (`org.measly:torch-native:{libtorchVersion}-{djlVersion}`), multiple
-  libtorch versions coexist naturally as separate published artifacts —
-  no registry or manifest of "supported versions" needs to live in this
+  (`org.measly:torch-native:{libtorchVersion}-{djlVersion}-{releaseAttempt}`),
+  multiple libtorch versions coexist naturally as separate published
+  artifacts — no registry or manifest of "supported versions" needs to
+  live in this
   repo.
 - A consuming application selects its libtorch version the same way it
   selects any other dependency version: by pinning the `torch-native`
@@ -307,9 +313,28 @@ imports anything from this project's packages.
   tag, matching the `ai.djl.pytorch:pytorch-engine:0.36.0` API this
   project depends on.
 - Initial target libtorch version: `2.12.0`. First published coordinate
-  is `org.measly:torch-native:2.12.0-0.36.0`.
-- Release process is CI-driven: a `torch-native` build/publish is
-  triggered through CI, not run and pushed manually. Per "Multi-Version
+  is `org.measly:torch-native:2.12.0-0.36.0-1`.
+- Published version carries a release-attempt suffix:
+  `{libtorchVersion}-{djlVersion}-{releaseAttempt}` (default
+  `releaseAttempt=1`), matching the org's pkgrev convention already used
+  by `iree-runtime-dist`/`executorch-runtime-dist` (tags like `v3.11.0-1`,
+  `v3.11.0-2`, ...). Central is immutable, so a retry after a failed
+  release — whether a plain CI/build failure or a genuine fix needed
+  after an already-published version turns out broken — needs a new
+  coordinate either way; `releaseAttempt` is the only version lever this
+  project has that isn't tied to an upstream fact (`libtorchVersion`,
+  `djlVersion`), so it covers both cases rather than adding a second,
+  redundant field.
+- Release process is CI-driven and **tag-only** — no `workflow_dispatch`
+  path can reach the publish step, matching every other tag-triggered
+  release workflow in the org (`djl-iree-engine`, `iree-runtime-dist`,
+  `executorch-runtime-dist`). The release tag format is
+  `torch-native-v{libtorchVersion}-{djlVersion}-{releaseAttempt}` (e.g.
+  `torch-native-v2.12.0-0.36.0-1`); a retry pushes a new tag with the
+  next `releaseAttempt`, never reuses or force-pushes a prior one. A
+  separate, non-publishing workflow accepts manual dispatch for build/test
+  verification (see Task 8's dry-run workflow) — the pipeline can be
+  proven out without any tag or any live-publish risk. Per "Multi-Version
   Support" above, each libtorch version is its own build/publish — CI
   does not need to produce every supported version in one run.
 - No active runtime installer/provisioner module: packaging `torch-native`'s

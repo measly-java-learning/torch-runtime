@@ -16,7 +16,7 @@
 - Never depend on `ai.djl.pytorch:pytorch-jni` or `ai.djl.pytorch:pytorch-native-cpu`, at compile or test scope.
 - DJL git ref: `v0.36.0`, matching `ai.djl.pytorch:pytorch-engine:0.36.0`.
 - Initial libtorch version: `2.12.0`. Libtorch version must remain a build parameter (`-PlibtorchVersion=...`), never hardcoded in a way that blocks a future version bump.
-- Published coordinate: `org.measly:torch-native:{libtorchVersion}-{djlVersion}` (e.g. `2.12.0-0.36.0`), group `org.measly`.
+- Published coordinate: `org.measly:torch-native:{libtorchVersion}-{djlVersion}-{releaseAttempt}` (e.g. `2.12.0-0.36.0-1`), group `org.measly`. `releaseAttempt` defaults to `1`; a retry after a failed release bumps it, matching the org's pkgrev convention (`iree-runtime-dist`/`executorch-runtime-dist`) — Central is immutable, so a retry (whether a CI flake or a genuine post-release fix) needs a new coordinate either way.
 - Release process is CI-driven (GitHub Actions), not manual `gradle publish` from a developer machine.
 - AOTInductor/`.pt2` support is out of scope for this plan.
 - `JAVA_HOME` must be explicitly set (not left to whatever `java` happens to resolve first on `PATH`) for every `./gradlew`/`javac` invocation in this plan, both locally and in CI — this workstation has multiple JVMs installed (`/usr/lib/jvm/zulu-17-amd64`, `/usr/lib/jvm/java-21-amazon-corretto`, `/usr/lib/jvm/zulu-25-amd64`), and DJL's `build.sh` (Task 3) invokes `javac` directly, not through Gradle's toolchain resolution, so an unset or mismatched `JAVA_HOME` is a real source of a JDK-17-vs-something-else mismatch. Task 1 Step 1 sets it locally; Task 8 verifies it in CI.
@@ -424,7 +424,7 @@ This project publishes the same way every other `measly-java-learning` artifact 
 - Modify: `gradle/libs.versions.toml`
 
 **Interfaces:**
-- Produces: a `com.vanniktech.maven.publish`-configured publication, coordinate `org.measly:torch-native:{libtorchVersion}-{djlVersion}`. Consumed by Task 8 (CI workflow), via the `publishAndReleaseToMavenCentral` task the plugin provides and the org-level secrets above.
+- Produces: a `com.vanniktech.maven.publish`-configured publication, coordinate `org.measly:torch-native:{libtorchVersion}-{djlVersion}-{releaseAttempt}`. Consumed by Task 8 (CI workflow), via the `publishAndReleaseToMavenCentral` task the plugin provides and the org-level secrets above.
 
 - [ ] **Step 1: Add the plugin to the version catalog**
 
@@ -459,7 +459,14 @@ group = "org.measly"
 val libtorchVersion: String = (project.findProperty("libtorchVersion") as String?) ?: "2.12.0"
 val djlVersion = "0.36.0"
 val nativeClassifier = "linux-x86_64"
-version = "$libtorchVersion-$djlVersion"
+// Release-attempt suffix, matching the org's pkgrev convention (see e.g.
+// measly-java-learning/iree-runtime-dist's v<version>-<pkgrev> tags): a retry after a failed
+// release gets a genuinely new Maven coordinate, since Central can reject a re-publish attempt
+// under a coordinate it already has a (possibly failed/partial) deployment record for — and the
+// same field covers the "already-published version turned out broken, need a fix" case too,
+// since it's the only version lever this project has that isn't tied to an upstream fact.
+val releaseAttempt: String = (project.findProperty("releaseAttempt") as String?) ?: "1"
+version = "$libtorchVersion-$djlVersion-$releaseAttempt"
 ```
 
 Task 3 originally declared `libtorchVersion`, `djlVersion`, and `nativeClassifier` further down the file (right before the `buildNativeLib` task). Delete that later `val libtorchVersion = ...` / `val djlVersion = "0.36.0"` / `val nativeClassifier = "linux-x86_64"` block now that they're declared here instead — a Kotlin script can't declare the same `val` name twice at the same scope. Everything below (`djlSrcDir`, `pytorchNativeDir`, `buildNativeLib`, `collectNativeLibs`, etc.) keeps working unchanged, since these three values are still in top-level script scope, just declared earlier.
@@ -514,7 +521,7 @@ Expected: `BUILD SUCCESSFUL`. The plugin only requires signing/Central credentia
 - [ ] **Step 5: Verify the published coordinate and POM**
 
 Run: `find ~/.m2/repository/org/measly/torch-native -type f`
-Expected: files under `~/.m2/repository/org/measly/torch-native/2.12.0-0.36.0/`, including `torch-native-2.12.0-0.36.0.jar`, `torch-native-2.12.0-0.36.0.pom`, `torch-native-2.12.0-0.36.0-javadoc.jar`, `torch-native-2.12.0-0.36.0-sources.jar`.
+Expected: files under `~/.m2/repository/org/measly/torch-native/2.12.0-0.36.0-1/`, including `torch-native-2.12.0-0.36.0-1.jar`, `torch-native-2.12.0-0.36.0-1.pom`, `torch-native-2.12.0-0.36.0-1-javadoc.jar`, `torch-native-2.12.0-0.36.0-1-sources.jar`.
 
 - [ ] **Step 6: Commit**
 
@@ -739,12 +746,24 @@ This mirrors `djl-iree-engine`'s actual, working `.github/workflows/publish.yml`
 - Confirm these are present (likely already bundled in `manylinux_2_28` since it's built for compiling Python C-extension wheels, but verify rather than assume): `cmake`, `gcc-c++`, `curl`, `unzip`, `git`. If any are missing from the base image, add them via `dnf install -y`.
 - Once published, pin it by **digest** (not a floating tag) in a checked-in `.torch-native-builder-image` file at the repo root — same convention as `djl-iree-engine`'s `.engine-build-image` — so Step 1 below has something concrete to resolve. Until that file exists with a real digest, this task's workflow can be written and committed, but will fail at the `docker run` step when it actually runs.
 
+**Two workflows, not one.** The rest of the org's tag-triggered release workflows (`djl-iree-engine`, `iree-runtime-dist`, `executorch-runtime-dist`) never accept a `workflow_dispatch` on the publish path at all — a real release is always a deliberate tag push, nothing else. Discussed at length and confirmed: match that exactly for the actual publish path, but add a *separate* workflow that can be dispatched manually to exercise the native build + Gradle build/test — never the publish step — so the pipeline (including the as-yet-unbuilt container image) can be proven out without any tag or any live-publish risk.
+
+**Tag format carries a release-attempt marker**, matching the org's pkgrev convention (`iree-runtime-dist` tags like `v3.11.0-1`, `v3.11.0-2`, ...; `executorch-runtime-dist` the same) rather than a bare `torch-native-v{libtorchVersion}-{djlVersion}`: `torch-native-v{libtorchVersion}-{djlVersion}-{releaseAttempt}`, e.g. `torch-native-v2.12.0-0.36.0-1`. A retry after a failed release (Central never saw the first attempt, or it did and the result needs fixing) pushes `torch-native-v2.12.0-0.36.0-2` — never reuses or force-pushes the first tag. This is deliberately unoptimized (some tags will represent attempts that never actually reached Central) in favor of matching the rest of the org exactly.
+
+**Prerequisite — outside this plan:** the release workflow runs `build.sh` inside a purpose-built container image, `torch-native-builder`, that does not yet exist. Provisioning it is out of scope for this plan (it belongs in `https://github.com/measly-java-learning/base-docker-images`, mirroring wherever `engine-build` itself is built), but here is exactly what it needs to contain:
+
+- **Base:** `quay.io/pypa/manylinux_2_28_x86_64` (AlmaLinux 8, glibc 2.28 — see the design doc's "glibc Compatibility" section for why).
+- **A JDK** — any recent LTS is fine; it's only used inside `build.sh` to run `javac -h` for JNI header generation, never to run Gradle (Gradle runs on the host runner with JDK 17 via `actions/setup-java`, matching `djl-iree-engine`'s split — their own container image actually carries Corretto **8** for exactly this reason).
+- Confirm these are present (likely already bundled in `manylinux_2_28` since it's built for compiling Python C-extension wheels, but verify rather than assume): `cmake`, `gcc-c++`, `curl`, `unzip`, `git`. If any are missing from the base image, add them via `dnf install -y`.
+- Once published, pin it by **digest** (not a floating tag) in a checked-in `.torch-native-builder-image` file at the repo root — same convention as `djl-iree-engine`'s `.engine-build-image` — so Step 1 below has something concrete to resolve. Until that file exists with a real digest, this task's workflows can be written and committed, but will fail at the `docker run` step when they actually run.
+
 **Files:**
 - Create: `.github/workflows/torch-native-release.yml`
+- Create: `.github/workflows/torch-native-dry-run.yml`
 - Create: `.torch-native-builder-image` (placeholder content until the image above is published — see Step 1)
 
 **Interfaces:**
-- Consumes: the `torch-native-builder` image described above (via `.torch-native-builder-image`), Task 5's `mavenPublishing`/`publishAndReleaseToMavenCentral` wiring, and the org-level secrets `ORG_GRADLE_PROJECT_MAVENCENTRALUSERNAME`, `ORG_GRADLE_PROJECT_MAVENCENTRALPASSWORD`, `ORG_GRADLE_PROJECT_SIGNINGINMEMORYKEY`, `ORG_GRADLE_PROJECT_SIGNINGINMEMORYKEYPASSWORD` (already provisioned at the org level — confirmed present on `djl-iree-engine`'s workflow, nothing new to add here).
+- Consumes: the `torch-native-builder` image described above (via `.torch-native-builder-image`), Task 5's `mavenPublishing`/`publishAndReleaseToMavenCentral` wiring, and — for the release workflow only — the org-level secrets `ORG_GRADLE_PROJECT_MAVENCENTRALUSERNAME`, `ORG_GRADLE_PROJECT_MAVENCENTRALPASSWORD`, `ORG_GRADLE_PROJECT_SIGNINGINMEMORYKEY`, `ORG_GRADLE_PROJECT_SIGNINGINMEMORYKEYPASSWORD` (already provisioned at the org level — confirmed present on `djl-iree-engine`'s workflow, nothing new to add here).
 
 - [ ] **Step 1: Add the pinned-image reference file**
 
@@ -754,9 +773,9 @@ This mirrors `djl-iree-engine`'s actual, working `.github/workflows/publish.yml`
 ghcr.io/measly-java-learning/torch-native-builder@sha256:0000000000000000000000000000000000000000000000000000000000000000
 ```
 
-This is a placeholder digest — replace it with the real one once `base-docker-images` publishes the image (`docker inspect --format='{{index .RepoDigests 0}}' <image>` after pulling it gives the exact string to use). The workflow below reads this file rather than hardcoding a tag, matching `djl-iree-engine`'s `.engine-build-image` convention.
+This is a placeholder digest — replace it with the real one once `base-docker-images` publishes the image (`docker inspect --format='{{index .RepoDigests 0}}' <image>` after pulling it gives the exact string to use). Both workflows below read this file rather than hardcoding a tag, matching `djl-iree-engine`'s `.engine-build-image` convention.
 
-- [ ] **Step 2: Write the workflow**
+- [ ] **Step 2: Write the release workflow (tag-only, no manual trigger)**
 
 `.github/workflows/torch-native-release.yml`:
 
@@ -764,12 +783,6 @@ This is a placeholder digest — replace it with the real one once `base-docker-
 name: torch-native release
 
 on:
-  workflow_dispatch:
-    inputs:
-      libtorchVersion:
-        description: "libtorch CPU version to build against"
-        required: true
-        default: "2.12.0"
   push:
     tags:
       - "torch-native-v*"
@@ -783,16 +796,29 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Resolve libtorch version
+      # Fails fast (exit 1) on anything that doesn't match, rather than letting a malformed
+      # tag silently flow through as a garbage -PlibtorchVersion= value.
+      - name: Parse and validate the release tag
         id: version
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "libtorchVersion=${{ inputs.libtorchVersion }}" >> "$GITHUB_OUTPUT"
+          TAG="${GITHUB_REF_NAME}"
+          if [[ "$TAG" =~ ^torch-native-v([0-9]+\.[0-9]+\.[0-9]+)-([0-9]+\.[0-9]+\.[0-9]+)-([0-9]+)$ ]]; then
+            LIBTORCH_VERSION="${BASH_REMATCH[1]}"
+            TAG_DJL_VERSION="${BASH_REMATCH[2]}"
+            RELEASE_ATTEMPT="${BASH_REMATCH[3]}"
           else
-            # tag format: torch-native-v<libtorchVersion>-<djlVersion>, e.g. torch-native-v2.12.0-0.36.0
-            TAG="${GITHUB_REF_NAME#torch-native-v}"
-            echo "libtorchVersion=${TAG%-*}" >> "$GITHUB_OUTPUT"
+            echo "Tag '$TAG' does not match torch-native-v<libtorchVersion>-<djlVersion>-<releaseAttempt>, e.g. torch-native-v2.12.0-0.36.0-1" >&2
+            exit 1
           fi
+          # djlVersion is a constant in torch-native/build.gradle.kts, not a build input — this
+          # only catches a mistyped tag before spending a build on it, doesn't select anything.
+          EXPECTED_DJL_VERSION="0.36.0"
+          if [ "$TAG_DJL_VERSION" != "$EXPECTED_DJL_VERSION" ]; then
+            echo "Tag djlVersion '$TAG_DJL_VERSION' does not match build.gradle.kts's djlVersion '$EXPECTED_DJL_VERSION'" >&2
+            exit 1
+          fi
+          echo "libtorchVersion=$LIBTORCH_VERSION" >> "$GITHUB_OUTPUT"
+          echo "releaseAttempt=$RELEASE_ATTEMPT" >> "$GITHUB_OUTPUT"
 
       - name: Resolve the pinned builder image
         run: echo "TORCH_NATIVE_BUILDER_IMAGE=$(cat .torch-native-builder-image)" >> "$GITHUB_ENV"
@@ -832,12 +858,14 @@ jobs:
           ./gradlew :torch-native:build
           -x :torch-native:buildNativeLib -x :torch-native:extractLibtorchZip -x :torch-native:fetchLibtorchZip
           -PlibtorchVersion=${{ steps.version.outputs.libtorchVersion }}
+          -PreleaseAttempt=${{ steps.version.outputs.releaseAttempt }}
 
       - name: Publish and release to Maven Central
         run: >-
           ./gradlew :torch-native:publishAndReleaseToMavenCentral
           -x :torch-native:buildNativeLib -x :torch-native:extractLibtorchZip -x :torch-native:fetchLibtorchZip
           -PlibtorchVersion=${{ steps.version.outputs.libtorchVersion }}
+          -PreleaseAttempt=${{ steps.version.outputs.releaseAttempt }}
         env:
           ORG_GRADLE_PROJECT_mavenCentralUsername: ${{ secrets.ORG_GRADLE_PROJECT_MAVENCENTRALUSERNAME }}
           ORG_GRADLE_PROJECT_mavenCentralPassword: ${{ secrets.ORG_GRADLE_PROJECT_MAVENCENTRALPASSWORD }}
@@ -845,18 +873,78 @@ jobs:
           ORG_GRADLE_PROJECT_signingInMemoryKeyPassword: ${{ secrets.ORG_GRADLE_PROJECT_SIGNINGINMEMORYKEYPASSWORD }}
 ```
 
-- [ ] **Step 3: Verify the workflow YAML is well-formed**
+- [ ] **Step 3: Write the dry-run workflow (manual trigger, never publishes)**
 
-Run: `python3 -c "import yaml; yaml.safe_load(open('.github/workflows/torch-native-release.yml'))"`
-Expected: no output, exit code 0 (a YAML parse error would raise and print a traceback).
+`.github/workflows/torch-native-dry-run.yml`:
 
-- [ ] **Step 4: Commit**
+```yaml
+name: torch-native dry run
 
-```bash
-git add .github/workflows/torch-native-release.yml .torch-native-builder-image
-git commit -m "Add CI release workflow for torch-native, mirroring djl-iree-engine's publish pattern"
+on:
+  workflow_dispatch:
+    inputs:
+      libtorchVersion:
+        description: "libtorch CPU version to build against (dry run — never published)"
+        required: true
+        default: "2.12.0"
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - name: Resolve the pinned builder image
+        run: echo "TORCH_NATIVE_BUILDER_IMAGE=$(cat .torch-native-builder-image)" >> "$GITHUB_ENV"
+
+      - name: Build libdjl_torch.so inside the pinned builder image
+        run: |
+          docker run --rm \
+            -v ${{ github.workspace }}:/workspace \
+            -w /workspace/torch-native/djl-src/engines/pytorch/pytorch-native \
+            "${TORCH_NATIVE_BUILDER_IMAGE}" \
+            /bin/bash build.sh ${{ inputs.libtorchVersion }} cpu cxx11 x86_64
+
+      - name: Verify the glibc floor of the compiled shim
+        run: |
+          docker run --rm \
+            -v ${{ github.workspace }}:/workspace \
+            "${TORCH_NATIVE_BUILDER_IMAGE}" \
+            /bin/bash -c "ldd --version | head -1"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5.6.0
+        with:
+          java-version: "17"
+          distribution: "zulu"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      # Stops at `build` (compile + package + test) — this workflow has no publish step at
+      # all, not even a disabled one, so there is no path from a manual dispatch to Central.
+      - name: Build, test, and package
+        run: >-
+          ./gradlew :torch-native:build
+          -x :torch-native:buildNativeLib -x :torch-native:extractLibtorchZip -x :torch-native:fetchLibtorchZip
+          -PlibtorchVersion=${{ inputs.libtorchVersion }}
 ```
 
-- [ ] **Step 5: Flag the outstanding image dependency**
+- [ ] **Step 4: Verify both workflow YAML files are well-formed**
 
-No file changes — tell the user that `.torch-native-builder-image` currently holds a placeholder digest and `.github/workflows/torch-native-release.yml` will fail at the `docker run` step until `torch-native-builder` is actually published in `base-docker-images` and the real digest is filled in. The org-level Maven Central secrets already exist (confirmed via `djl-iree-engine`), so nothing else is outstanding for this task.
+Run: `python3 -c "import yaml; yaml.safe_load(open('.github/workflows/torch-native-release.yml')); yaml.safe_load(open('.github/workflows/torch-native-dry-run.yml'))"`
+Expected: no output, exit code 0 (a YAML parse error would raise and print a traceback).
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add .github/workflows/torch-native-release.yml .github/workflows/torch-native-dry-run.yml .torch-native-builder-image
+git commit -m "Add tag-only release workflow and a separate manual dry-run workflow for torch-native"
+```
+
+- [ ] **Step 6: Flag the outstanding image dependency**
+
+No file changes — tell the user that `.torch-native-builder-image` currently holds a placeholder digest and both workflows will fail at the `docker run` step until `torch-native-builder` is actually published in `base-docker-images` and the real digest is filled in. The org-level Maven Central secrets already exist (confirmed via `djl-iree-engine`), so nothing else is outstanding for this task.
