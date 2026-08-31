@@ -3,9 +3,14 @@ import java.io.ByteArrayOutputStream
 
 plugins {
     `java-library`
+    alias(libs.plugins.maven.publish)
 }
 
 group = "org.measly"
+val libtorchVersion: String = (project.findProperty("libtorchVersion") as String?) ?: "2.12.0"
+val djlVersion = "0.36.0"
+val nativeClassifier = "linux-x86_64"
+version = "$libtorchVersion-$djlVersion"
 
 repositories {
     mavenCentral()
@@ -23,10 +28,6 @@ testing {
         }
     }
 }
-
-val libtorchVersion: String = (project.findProperty("libtorchVersion") as String?) ?: "2.12.0"
-val djlVersion = "0.36.0"
-val nativeClassifier = "linux-x86_64"
 
 val djlSrcDir = layout.projectDirectory.dir("djl-src")
 val pytorchNativeDir = djlSrcDir.dir("engines/pytorch/pytorch-native")
@@ -178,7 +179,45 @@ java {
     }
 }
 
+
 tasks.named<ProcessResources>("processResources") {
     dependsOn(generatePytorchProperties, generateTorchNativeMetadata)
     from(nativeDistDir)
+}
+
+
+mavenPublishing {
+    publishToMavenCentral()
+    signAllPublications()
+
+    coordinates(group.toString(), "torch-native", version.toString())
+
+    pom {
+        name.set("Torch Native")
+        description.set(
+            "Self-built libdjl_torch JNI glue + CPU libtorch runtime, packaged for " +
+                "DJL's stock native-library discovery, decoupled from DJL's own " +
+                "pytorch-jni release cadence."
+        )
+        inceptionYear.set("2026")
+        url.set("https://github.com/measly-java-learning/torch-runtime")
+        licenses {
+            license {
+                name.set("The Apache License, Version 2.0")
+                url.set("http://www.apache.org/licenses/LICENSE-2.0.txt")
+            }
+        }
+        developers {
+            developer {
+                id.set("corey-cole")
+                name.set("Corey Cole")
+                url.set("https://github.com/corey-cole")
+            }
+        }
+        scm {
+            url.set("https://github.com/measly-java-learning/torch-runtime")
+            connection.set("scm:git:git://github.com/measly-java-learning/torch-runtime.git")
+            developerConnection.set("scm:git:ssh://git@github.com/measly-java-learning/torch-runtime.git")
+        }
+    }
 }
