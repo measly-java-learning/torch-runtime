@@ -19,6 +19,7 @@
 - Published coordinate: `org.measly:torch-native:{libtorchVersion}-{djlVersion}` (e.g. `2.12.0-0.36.0`), group `org.measly`.
 - Release process is CI-driven (GitHub Actions), not manual `gradle publish` from a developer machine.
 - AOTInductor/`.pt2` support is out of scope for this plan.
+- `JAVA_HOME` must be explicitly set (not left to whatever `java` happens to resolve first on `PATH`) for every `./gradlew`/`javac` invocation in this plan, both locally and in CI — this workstation has multiple JVMs installed (`/usr/lib/jvm/zulu-17-amd64`, `/usr/lib/jvm/java-21-amazon-corretto`, `/usr/lib/jvm/zulu-25-amd64`), and DJL's `build.sh` (Task 3) invokes `javac` directly, not through Gradle's toolchain resolution, so an unset or mismatched `JAVA_HOME` is a real source of a JDK-17-vs-something-else mismatch. Task 1 Step 1 sets it locally; Task 8 verifies it in CI.
 
 ---
 
@@ -34,13 +35,22 @@
 **Interfaces:**
 - Produces: a `torch-native` Gradle module that builds and runs its (empty) test suite, with `libs.djl.api` and `libs.djl.pytorchEngine` version-catalog aliases available for later tasks.
 
-- [ ] **Step 1: Remove the placeholder modules**
+- [ ] **Step 1: Set `JAVA_HOME` to a JDK 17 install**
+
+This workstation has multiple JVMs; pin to the JDK 17 install so every `./gradlew` command in this plan (and DJL's `build.sh` in Task 3, which invokes `javac` directly) resolves the same, correct JDK.
+
+Run: `export JAVA_HOME=/usr/lib/jvm/zulu-17-amd64 && export PATH="$JAVA_HOME/bin:$PATH" && java -version`
+Expected: version output shows `17.0.19` (Zulu build). If this workstation's JDK 17 install lives elsewhere, substitute its actual path — confirm with `ls /usr/lib/jvm` first.
+
+Persist this for the rest of the session (all later steps in this plan assume `JAVA_HOME` is set this way): add the same two `export` lines to your shell profile (`~/.bashrc` or `~/.zshrc`) or re-run them in every new shell before invoking `./gradlew`.
+
+- [ ] **Step 2: Remove the placeholder modules**
 
 ```bash
 git rm -r api runtime
 ```
 
-- [ ] **Step 2: Add DJL version catalog entries**
+- [ ] **Step 3: Add DJL version catalog entries**
 
 Edit `gradle/libs.versions.toml`, adding to `[versions]` and `[libraries]`:
 
@@ -59,7 +69,7 @@ djl-pytorchEngine = { module = "ai.djl.pytorch:pytorch-engine", version.ref = "d
 
 (`commons-math3`/`guava` entries are leftover from the old placeholder modules; leave them for now — removing unused catalog entries is out of scope for this plan.)
 
-- [ ] **Step 3: Update `settings.gradle.kts`**
+- [ ] **Step 4: Update `settings.gradle.kts`**
 
 ```kotlin
 plugins {
@@ -71,7 +81,7 @@ rootProject.name = "measly-java-learning"
 include("torch-native")
 ```
 
-- [ ] **Step 4: Create `torch-native/build.gradle.kts`**
+- [ ] **Step 5: Create `torch-native/build.gradle.kts`**
 
 ```kotlin
 plugins {
@@ -104,7 +114,7 @@ java {
 }
 ```
 
-- [ ] **Step 5: Add a placeholder test to confirm the module wires up**
+- [ ] **Step 6: Add a placeholder test to confirm the module wires up**
 
 `torch-native/src/test/java/org/measly/torchnative/PlaceholderTest.java`:
 
@@ -124,12 +134,12 @@ class PlaceholderTest {
 }
 ```
 
-- [ ] **Step 6: Run the build to confirm it's wired up**
+- [ ] **Step 7: Run the build to confirm it's wired up**
 
 Run: `./gradlew :torch-native:test`
 Expected: `BUILD SUCCESSFUL`, one test passing.
 
-- [ ] **Step 7: Commit**
+- [ ] **Step 8: Commit**
 
 ```bash
 git add settings.gradle.kts gradle/libs.versions.toml torch-native
@@ -216,6 +226,11 @@ Run: `command -v cmake && command -v curl && command -v unzip && command -v g++ 
 Expected: all five print a path, exit code 0.
 
 If any is missing, stop here and ask the user to install it (matches DJL's documented prerequisites in `torch-native/djl-src/engines/pytorch/pytorch-native/README.md`: `cmake curl unzip g++`, plus a JDK for `javac`) — do not attempt to install packages yourself.
+
+Also confirm `JAVA_HOME` (set in Task 1 Step 1) is still exported in this shell and that `javac` resolves from inside it, since `build.sh` calls `javac` directly rather than through Gradle's toolchain:
+
+Run: `echo "$JAVA_HOME" && [ "$(command -v javac)" = "$JAVA_HOME/bin/javac" ] && echo "javac matches JAVA_HOME"`
+Expected: prints the `JAVA_HOME` path, then `javac matches JAVA_HOME`. If they don't match, re-run Task 1 Step 1's `export` lines in this shell before continuing.
 
 - [ ] **Step 3: Run the native build**
 
@@ -652,6 +667,12 @@ jobs:
         with:
           java-version: "17"
           distribution: "temurin"
+
+      - name: Verify JAVA_HOME
+        run: |
+          echo "JAVA_HOME=$JAVA_HOME"
+          "$JAVA_HOME/bin/java" -version
+          [ "$(command -v javac)" = "$JAVA_HOME/bin/javac" ]
 
       - name: Install native build prerequisites
         run: sudo apt-get update && sudo apt-get install -y locales cmake curl unzip software-properties-common g++
