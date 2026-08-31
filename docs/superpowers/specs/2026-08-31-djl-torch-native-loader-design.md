@@ -120,9 +120,9 @@ torch-native/          — native build + jar packaging (published artifact)
     `0.36.0-libdjl_torch.so`) — all listed in the manifest's `libraries=`.
 - Also emits `torch-native-metadata.properties` (a separate resource, not
   part of DJL's own manifest format): `libtorchVersion`, `djlEngineGitRef`,
-  `cxx11Abi`, `classifier`. This is the forward-compat anchor described
-  below — not consumed by anything in this milestone, but the contract a
-  future AOTInductor wrapper build will rely on.
+  `cxx11Abi`, `classifier`, `glibcFloor`. This is the forward-compat anchor
+  described below — not consumed by anything in this milestone, but the
+  contract a future AOTInductor wrapper build will rely on.
 - Published to Maven Central as `org.measly:torch-native`, using DJL's own
   `pytorch-jni` versioning scheme: `{libtorchVersion}-{djlVersion}` (e.g.
   `2.12.0-0.36.0`), with a platform classifier per DJL's own convention
@@ -130,8 +130,37 @@ torch-native/          — native build + jar packaging (published artifact)
   project's other DJL-engine builds. Consuming applications add it as a
   normal runtime dependency alongside `ai.djl:api` and
   `ai.djl.pytorch:pytorch-engine` — no other wiring required. A local build
-  remains available for development and for producing new versions to
-  publish.
+  remains available for development and testing, but **only the CI build
+  (see "glibc Compatibility" below) is ever published** — a locally-built
+  jar inherits whatever glibc the developer's own machine happens to have,
+  which is not a floor this project controls or wants to publish.
+
+---
+
+## glibc Compatibility
+
+`libdjl_torch.so` links dynamically against glibc symbols at the versions
+available on whatever machine compiles it. Building on a recent distribution
+(e.g. GitHub's `ubuntu-latest` runner, currently Ubuntu 24.04 / glibc 2.39)
+would silently make that newer glibc a hard runtime requirement for every
+consumer of the published artifact — well above what libtorch itself
+actually needs. Libtorch's own official CPU builds for 2.7 and later target
+a glibc floor of `2.28`.
+
+To avoid raising that floor, the CI build (Task 8 in the implementation
+plan) compiles `libdjl_torch.so` inside a `quay.io/pypa/manylinux_2_28_x86_64`
+container (AlmaLinux 8, glibc 2.28) — not directly on the GitHub-hosted
+runner's own OS. This is the same technique PyPI wheel builders use for
+`manylinux`-tagged wheels, applied here for the same reason: match the
+floor to what the linked native code actually requires, not to whatever the
+build host happens to ship. The resulting glibc floor is recorded in
+`torch-native-metadata.properties` as `glibcFloor=2.28`, alongside the other
+build-provenance fields.
+
+Local development builds (Task 3, run directly on a developer's own
+workstation) are exempt from this — they're for running this project's own
+tests, never published. Only the CI container's output is ever published to
+Maven Central.
 
 ---
 
