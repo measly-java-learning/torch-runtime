@@ -600,9 +600,45 @@ git commit -m "Add smoke test verifying stock DJL loads the packaged torch-nativ
 **Interfaces:**
 - Consumes: `ai.djl.Model`, `ai.djl.inference.Predictor`, `ai.djl.translate.Translator`, `ai.djl.ndarray.NDList`, `ai.djl.ndarray.NDManager` (all from `ai.djl:api`, already a test dependency).
 
-- [ ] **Step 1: Generate a trivial TorchScript model**
+- [ ] **Step 1a: Confirm Python 3 is available**
 
-This requires a Python environment with `torch` installed (`pip install torch`, matching version 2.12.0 if available, otherwise any recent 2.x — the model is a trivial scripted `x + 1`, not sensitive to the exact torch version).
+Run: `python3 --version`
+Expected: prints a `Python 3.x.y` version. If this command isn't found, stop here and ask the user to install Python 3 — do not attempt to install it yourself.
+
+- [ ] **Step 1b: Create an isolated virtual environment**
+
+This model is generated once, by a throwaway Python environment scoped to this repo — it is not a project dependency, so it gets its own venv rather than touching any system or user-wide Python install.
+
+Run: `python3 -m venv torch-native/.venv-model-gen`
+Expected: no output; the command exits 0 and creates `torch-native/.venv-model-gen/`.
+
+Verify it was created correctly: `ls torch-native/.venv-model-gen/bin/activate`
+Expected: prints that path with no "No such file" error.
+
+- [ ] **Step 1c: Activate the virtual environment**
+
+Run: `source torch-native/.venv-model-gen/bin/activate`
+Expected: your shell prompt gains a `(.venv-model-gen)` prefix. Verify with: `which python3`
+Expected: prints a path inside `torch-native/.venv-model-gen/bin/`, not a system path like `/usr/bin/python3`. If it still points outside the venv, the `source` step above didn't take effect in this shell — re-run it before continuing.
+
+Every command in Steps 1d–1f below assumes this venv is still active in the current shell. If you open a new shell, re-run Step 1c before continuing.
+
+- [ ] **Step 1d: Upgrade pip inside the venv**
+
+Run: `pip install --upgrade pip`
+Expected: `BUILD SUCCESSFUL` is not applicable here (this is pip, not Gradle) — expect a line like `Successfully installed pip-...` with no errors.
+
+- [ ] **Step 1e: Install a CPU-only torch wheel**
+
+Use PyTorch's CPU-only package index — the default index would otherwise pull a much larger CUDA-enabled wheel that this throwaway environment doesn't need:
+
+Run: `pip install --index-url https://download.pytorch.org/whl/cpu torch`
+Expected: ends with `Successfully installed torch-...`. This is a real, sizeable download (100s of MB); expect a few minutes depending on connection speed.
+
+Verify the install: `python3 -c "import torch; print(torch.__version__)"`
+Expected: prints a version string starting with `2.` (any recent 2.x is fine — this model is a trivial scripted `x + 1`, not sensitive to the exact torch version, so it doesn't need to match the `2.12.0` libtorch version `torch-native` itself builds against).
+
+- [ ] **Step 1f: Generate the model file**
 
 Run:
 
@@ -620,7 +656,20 @@ scripted.save("torch-native/src/test/resources/models/add_one/add_one.pt")
 EOF
 ```
 
-Expected: `torch-native/src/test/resources/models/add_one/add_one.pt` exists.
+Expected: `torch-native/src/test/resources/models/add_one/add_one.pt` exists. Verify with: `ls -la torch-native/src/test/resources/models/add_one/add_one.pt`
+
+- [ ] **Step 1g: Deactivate and clean up the venv**
+
+The venv was only a means to produce the `.pt` file above; it isn't needed after this step, and its ~2GB of installed packages shouldn't be committed.
+
+Run: `deactivate && rm -rf torch-native/.venv-model-gen`
+Expected: your shell prompt loses the `(.venv-model-gen)` prefix; the directory is gone (`ls torch-native/.venv-model-gen` reports "No such file or directory").
+
+Add `.venv-model-gen/` to `.gitignore` (belt-and-suspenders, in case a future run of this step isn't cleaned up before a commit) — append this line to the root `.gitignore`:
+
+```
+.venv-model-gen/
+```
 
 - [ ] **Step 2: Write the integration test**
 
@@ -673,7 +722,7 @@ Expected: `BUILD SUCCESSFUL`. Any accidental fallback to `publish.djl.ai` or `do
 - [ ] **Step 4: Commit**
 
 ```bash
-git add torch-native/src/test/resources/models/add_one/add_one.pt torch-native/src/test/java/org/measly/torchnative/AddOneModelIntegrationTest.java
+git add torch-native/src/test/resources/models/add_one/add_one.pt torch-native/src/test/java/org/measly/torchnative/AddOneModelIntegrationTest.java .gitignore
 git commit -m "Add network-free integration test running real inference through torch-native"
 ```
 
