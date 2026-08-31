@@ -52,7 +52,7 @@ val fetchLibtorchZip by tasks.registering {
             File(overridePath).copyTo(cachedZip)
         } else {
             val url =
-                "https://download.pytorch.org/libtorch/cpu/libtorch-cxx11-abi-shared-with-deps-" +
+                "https://download.pytorch.org/libtorch/cpu/libtorch-shared-with-deps-" +
                     "$version%2Bcpu.zip"
             logger.lifecycle("Downloading $url to $cachedZip")
             URI(url).toURL().openStream().use { input ->
@@ -71,8 +71,23 @@ val extractLibtorchZip by tasks.registering(Copy::class) {
     onlyIf { !libtorchDir.exists() }
 }
 
+val patchDjlBuildScript by tasks.registering {
+    val buildScript = pytorchNativeDir.dir("build.sh").asFile
+    doLast {
+        val original = buildScript.readText()
+        val patched = original.replace("""=~ ^(2.1.*)$""", """=~ ^2\.1\.""")
+        if (patched != original) {
+            buildScript.writeText(patched)
+            logger.lifecycle("Patched build.sh PT_VERSION regex for libtorch 2.1x prefix-match bug")
+        } else {
+            logger.lifecycle("build.sh PT_VERSION regex already patched")
+        }
+    }
+}
+
 val buildNativeLib by tasks.registering(Exec::class) {
     dependsOn(extractLibtorchZip)
+    dependsOn(patchDjlBuildScript)
     workingDir = pytorchNativeDir.asFile
     commandLine("bash", "build.sh", libtorchVersion, "cpu", "cxx11", "x86_64")
     outputs.dir(pytorchNativeDir.dir("build"))
