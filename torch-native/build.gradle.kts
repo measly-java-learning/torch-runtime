@@ -1,5 +1,4 @@
 import java.net.URI
-import java.io.ByteArrayOutputStream
 
 plugins {
     `java-library`
@@ -27,6 +26,14 @@ testing {
             useJUnitJupiter("6.0.1")
         }
     }
+}
+
+// Expected-version assertions in tests read these instead of hardcoding "2.12.0"/"0.36.0" —
+// a -PlibtorchVersion= bump then flows through automatically instead of also requiring a
+// separate edit to the test source.
+tasks.test {
+    systemProperty("torchNative.libtorchVersion", libtorchVersion)
+    systemProperty("torchNative.djlVersion", djlVersion)
 }
 
 val djlSrcDir = layout.projectDirectory.dir("djl-src")
@@ -120,8 +127,13 @@ val buildNativeLib by tasks.registering(Exec::class) {
     dependsOn(patchDjlBuildScript)
     workingDir = pytorchNativeDir.asFile
     commandLine("bash", "build.sh", libtorchVersion, "cpu", "cxx11", "x86_64")
+    // libtorch/ is extractLibtorchZip's output, read (not written) here — build.sh only
+    // populates it itself when absent, which never happens in this flow since
+    // extractLibtorchZip already guarantees it exists. Declaring it as an output here too
+    // (rather than an input) previously created overlapping-output ownership between the
+    // two tasks, which disables Gradle's up-to-date/cache correctness for both.
+    inputs.dir(pytorchNativeDir.dir("libtorch"))
     outputs.dir(pytorchNativeDir.dir("build"))
-    outputs.dir(pytorchNativeDir.dir("libtorch"))
 }
 
 val nativeDistDir = layout.buildDirectory.dir("native-dist")
@@ -151,7 +163,15 @@ val generatePytorchProperties by tasks.registering {
     inputs.property("libtorchVersion", version)
     inputs.dir(libDir)
     doLast {
-        val libraries = libDir.listFiles()!!.map { it.name }.sorted().joinToString(",")
+        val libFiles = libDir.listFiles()
+        if (libFiles == null || libFiles.isEmpty()) {
+            throw GradleException(
+                "No native libraries found in $libDir — collectNativeLibs' include() globs " +
+                    "(libc10.*, libgomp*, libtorch_cpu.*, libtorch.*) matched nothing. Check " +
+                    "whether this libtorch version renamed its shared libraries."
+            )
+        }
+        val libraries = libFiles.map { it.name }.sorted().joinToString(",")
         outputFile.parentFile.mkdirs()
         outputFile.writeText(
             "version=$version\nflavor=cpu\nclassifier=$classifier\nlibraries=$libraries\n"
@@ -165,19 +185,21 @@ val generateTorchNativeMetadata by tasks.registering {
     val version = libtorchVersion
     val djlRef = djlVersion
     val classifier = nativeClassifier
+    // Declared via providers.exec (not computed inside doLast) so the host's glibc version is
+    // a real, tracked task @Input — this is what the recorded value actually depends on, not
+    // libtorchVersion alone. Without this, a shared/remote Gradle build cache could replay a
+    // glibcFloor computed on one host's glibc onto a build that ran on a different one, since
+    // the cache key wouldn't have known the value could differ.
+    val glibcVersionOutput = providers.exec {
+        commandLine("ldd", "--version")
+    }.standardOutput.asText
     outputs.file(outputFile)
     inputs.property("libtorchVersion", version)
+    inputs.property("hostGlibcVersion", glibcVersionOutput)
     doLast {
-        // Record the actual glibc of the machine that ran buildNativeLib, not an assumed
-        // value — this is 2.28 for the CI container (Task 8) but will reflect whatever a
-        // local dev build's own workstation has, since local builds are never published.
-        val lddOutput = ByteArrayOutputStream()
-        val lddProc = ProcessBuilder("ldd", "--version").start()
-        lddProc.inputStream.use { it.copyTo(lddOutput) }
-        lddProc.waitFor()
         val glibcFloor =
-            Regex("""(\d+\.\d+)""").find(lddOutput.toString().lines().first())?.value
-                ?: throw GradleException("Could not parse glibc version from: $lddOutput")
+            Regex("""(\d+\.\d+)""").find(glibcVersionOutput.get().lines().first())?.value
+                ?: throw GradleException("Could not parse glibc version from: ${glibcVersionOutput.get()}")
 
         outputFile.parentFile.mkdirs()
         outputFile.writeText(
