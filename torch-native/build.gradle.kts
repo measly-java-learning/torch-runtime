@@ -9,7 +9,12 @@ group = "org.measly"
 val libtorchVersion: String = (project.findProperty("libtorchVersion") as String?) ?: "2.12.0"
 val djlVersion = "0.36.0"
 val nativeClassifier = "linux-x86_64"
-version = "$libtorchVersion-$djlVersion"
+// Release-attempt suffix, matching the org's pkgrev convention (see e.g.
+// measly-java-learning/iree-runtime-dist's v<version>-<pkgrev> tags): a retry after a failed
+// release gets a genuinely new Maven coordinate, since Central can reject a re-publish attempt
+// under a coordinate it already has a (possibly failed/partial) deployment record for.
+val releaseAttempt: String = (project.findProperty("releaseAttempt") as String?) ?: "1"
+version = "$libtorchVersion-$djlVersion-$releaseAttempt"
 
 repositories {
     mavenCentral()
