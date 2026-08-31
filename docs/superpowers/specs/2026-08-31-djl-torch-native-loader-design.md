@@ -213,12 +213,21 @@ the application only ever talks to DJL's own `PtEngine`/`Criteria`/
 
 ---
 
-## Open Questions / Follow-ups (not blocking this milestone)
+## Resolved Decisions
 
 - `torch-native`'s vendored C++ source is pinned to the DJL `0.36.0` git
   ref, matching the `ai.djl.pytorch:pytorch-engine:0.36.0` API this
-  project depends on. Which target libtorch CPU version to build against
-  first (populating the `{libtorchVersion}` half of the published
-  coordinate) is still to be decided when implementation starts.
-- Release process for `torch-native` (manual vs. CI-triggered) — to be
-  decided when implementation starts.
+  project depends on.
+- Initial target libtorch version: `2.12.0`. First published coordinate
+  is `org.measly:torch-native:2.12.0-0.36.0`.
+- Release process is CI-driven: a `torch-native` build/publish is
+  triggered through CI, not run and pushed manually. Per "Multi-Version
+  Support" above, each libtorch version is its own build/publish — CI
+  does not need to produce every supported version in one run.
+
+## Follow-ups (not blocking this milestone)
+
+- Concrete CI pipeline/trigger design for `torch-native` releases (what
+  starts a build — a tag, a manual dispatch, a version-bump PR merge —
+  and how classifier-specific jars get assembled and pushed to Maven
+  Central) is deferred to the implementation plan.
