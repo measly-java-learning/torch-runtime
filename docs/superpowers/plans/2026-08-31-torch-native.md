@@ -1,0 +1,692 @@
+# torch-native Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** Publish `org.measly:torch-native`, a Maven Central jar that packages a self-built `libdjl_torch.so` + CPU libtorch runtime so DJL's own `PtEngine`/`LibUtils` load PyTorch without depending on `ai.djl.pytorch:pytorch-jni` or `ai.djl.pytorch:pytorch-native-cpu`.
+
+**Architecture:** A single new Gradle module, `torch-native`, vendors DJL's `engines/pytorch/pytorch-native` C++ source (git submodule, pinned to `v0.36.0`) and shells out to DJL's own `build.sh` to compile `libdjl_torch.so` against a chosen libtorch version. The module then packages the result into a jar laid out exactly like DJL's own native jars (`native/lib/pytorch.properties` manifest + `pytorch/cpu/linux-x86_64/*.so`), so `Platform.detectPlatform()`/`LibUtils.copyNativeLibraryFromClasspath()` — 100% stock, unmodified DJL code — discover and extract it automatically. No custom Java loader is written.
+
+**Tech Stack:** Gradle (Kotlin DSL), Java 17, JUnit 5, `ai.djl:api` + `ai.djl.pytorch:pytorch-engine` (test-scoped), CMake/g++ (via DJL's vendored build script), GitHub Actions.
+
+**Spec:** `docs/superpowers/specs/2026-08-31-djl-torch-native-loader-design.md`
+
+## Global Constraints
+
+- Platform: Linux x86_64 only (`classifier = linux-x86_64`).
+- Never depend on `ai.djl.pytorch:pytorch-jni` or `ai.djl.pytorch:pytorch-native-cpu`, at compile or test scope.
+- DJL git ref: `v0.36.0`, matching `ai.djl.pytorch:pytorch-engine:0.36.0`.
+- Initial libtorch version: `2.12.0`. Libtorch version must remain a build parameter (`-PlibtorchVersion=...`), never hardcoded in a way that blocks a future version bump.
+- Published coordinate: `org.measly:torch-native:{libtorchVersion}-{djlVersion}` (e.g. `2.12.0-0.36.0`), group `org.measly`.
+- Release process is CI-driven (GitHub Actions), not manual `gradle publish` from a developer machine.
+- AOTInductor/`.pt2` support is out of scope for this plan.
+
+---
+
+### Task 1: Repo scaffolding — remove placeholders, add `torch-native` skeleton
+
+**Files:**
+- Modify: `settings.gradle.kts`
+- Modify: `gradle/libs.versions.toml`
+- Delete: `api/`, `runtime/` (unused `gradle init` placeholder modules)
+- Create: `torch-native/build.gradle.kts`
+- Create: `torch-native/src/test/java/org/measly/torchnative/PlaceholderTest.java`
+
+**Interfaces:**
+- Produces: a `torch-native` Gradle module that builds and runs its (empty) test suite, with `libs.djl.api` and `libs.djl.pytorchEngine` version-catalog aliases available for later tasks.
+
+- [ ] **Step 1: Remove the placeholder modules**
+
+```bash
+git rm -r api runtime
+```
+
+- [ ] **Step 2: Add DJL version catalog entries**
+
+Edit `gradle/libs.versions.toml`, adding to `[versions]` and `[libraries]`:
+
+```toml
+[versions]
+commons-math3 = "3.6.1"
+guava = "33.5.0-jre"
+djl = "0.36.0"
+
+[libraries]
+commons-math3 = { module = "org.apache.commons:commons-math3", version.ref = "commons-math3" }
+guava = { module = "com.google.guava:guava", version.ref = "guava" }
+djl-api = { module = "ai.djl:api", version.ref = "djl" }
+djl-pytorchEngine = { module = "ai.djl.pytorch:pytorch-engine", version.ref = "djl" }
+```
+
+(`commons-math3`/`guava` entries are leftover from the old placeholder modules; leave them for now — removing unused catalog entries is out of scope for this plan.)
+
+- [ ] **Step 3: Update `settings.gradle.kts`**
+
+```kotlin
+plugins {
+    // Apply the foojay-resolver plugin to allow automatic download of JDKs
+    id("org.gradle.toolchains.foojay-resolver-convention") version "1.0.0"
+}
+
+rootProject.name = "measly-java-learning"
+include("torch-native")
+```
+
+- [ ] **Step 4: Create `torch-native/build.gradle.kts`**
+
+```kotlin
+plugins {
+    `java-library`
+}
+
+group = "org.measly"
+
+repositories {
+    mavenCentral()
+}
+
+dependencies {
+    testImplementation(libs.djl.api)
+    testImplementation(libs.djl.pytorchEngine)
+}
+
+testing {
+    suites {
+        val test = named<JvmTestSuite>("test") {
+            useJUnitJupiter("6.0.1")
+        }
+    }
+}
+
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(17)
+    }
+}
+```
+
+- [ ] **Step 5: Add a placeholder test to confirm the module wires up**
+
+`torch-native/src/test/java/org/measly/torchnative/PlaceholderTest.java`:
+
+```java
+package org.measly.torchnative;
+
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import org.junit.jupiter.api.Test;
+
+class PlaceholderTest {
+
+    @Test
+    void moduleCompilesAndRuns() {
+        assertTrue(true);
+    }
+}
+```
+
+- [ ] **Step 6: Run the build to confirm it's wired up**
+
+Run: `./gradlew :torch-native:test`
+Expected: `BUILD SUCCESSFUL`, one test passing.
+
+- [ ] **Step 7: Commit**
+
+```bash
+git add settings.gradle.kts gradle/libs.versions.toml torch-native
+git commit -m "Replace placeholder api/runtime modules with torch-native skeleton"
+```
+
+---
+
+### Task 2: Vendor DJL's native source as a pinned git submodule
+
+**Files:**
+- Create: `.gitmodules`
+- Create: `torch-native/djl-src/` (git submodule content, not directly edited)
+
+**Interfaces:**
+- Produces: `torch-native/djl-src/engines/pytorch/pytorch-native/build.sh` and `torch-native/djl-src/engines/pytorch/pytorch-engine/src/main/java/ai/djl/pytorch/jni/PyTorchLibrary.java`, both consumed by Task 3's native build.
+
+- [ ] **Step 1: Add the submodule, pinned to the `v0.36.0` tag**
+
+```bash
+git submodule add https://github.com/deepjavalibrary/djl.git torch-native/djl-src
+cd torch-native/djl-src
+git checkout v0.36.0
+cd ../..
+git add torch-native/djl-src
+```
+
+- [ ] **Step 2: Verify the pinned files are present**
+
+Run: `ls torch-native/djl-src/engines/pytorch/pytorch-native/build.sh torch-native/djl-src/engines/pytorch/pytorch-engine/src/main/java/ai/djl/pytorch/jni/PyTorchLibrary.java`
+Expected: both paths print with no "No such file" error.
+
+- [ ] **Step 3: Verify the submodule is pinned to the tag commit, not a branch**
+
+Run: `cd torch-native/djl-src && git describe --tags --exact-match`
+Expected: prints `v0.36.0`.
+
+- [ ] **Step 4: Commit**
+
+```bash
+git add .gitmodules torch-native/djl-src
+git commit -m "Vendor DJL v0.36.0 as a submodule for the native build"
+```
+
+---
+
+### Task 3: Native build task — compile `libdjl_torch.so` against libtorch
+
+**Files:**
+- Modify: `torch-native/build.gradle.kts`
+
+**Interfaces:**
+- Consumes: `torch-native/djl-src/engines/pytorch/pytorch-native/build.sh` (Task 2).
+- Produces: Gradle task `buildNativeLib`, and on disk (after running it):
+  - `torch-native/djl-src/engines/pytorch/pytorch-native/build/libdjl_torch.so`
+  - `torch-native/djl-src/engines/pytorch/pytorch-native/libtorch/lib/{libc10.so,libgomp*,libtorch_cpu.so,libtorch.so}`
+  These paths are consumed by Task 4's `collectNativeLibs`.
+
+- [ ] **Step 1: Add the native-build task**
+
+Add to `torch-native/build.gradle.kts` (above the `java` block):
+
+```kotlin
+val libtorchVersion: String = (project.findProperty("libtorchVersion") as String?) ?: "2.12.0"
+val djlVersion = "0.36.0"
+val nativeClassifier = "linux-x86_64"
+
+val djlSrcDir = layout.projectDirectory.dir("djl-src")
+val pytorchNativeDir = djlSrcDir.dir("engines/pytorch/pytorch-native")
+
+val buildNativeLib by tasks.registering(Exec::class) {
+    workingDir = pytorchNativeDir.asFile
+    commandLine("bash", "build.sh", libtorchVersion, "cpu", "cxx11", "x86_64")
+    outputs.dir(pytorchNativeDir.dir("build"))
+    outputs.dir(pytorchNativeDir.dir("libtorch"))
+}
+```
+
+- [ ] **Step 2: Install native build prerequisites (one-time, local machine / CI image)**
+
+Run: `sudo apt-get update && sudo apt-get install -y locales cmake curl unzip software-properties-common g++`
+Expected: installs cleanly (this matches DJL's own documented prerequisites in `torch-native/djl-src/engines/pytorch/pytorch-native/README.md`).
+
+- [ ] **Step 3: Run the native build**
+
+Run: `./gradlew :torch-native:buildNativeLib -PlibtorchVersion=2.12.0`
+Expected: `BUILD SUCCESSFUL`. This downloads libtorch 2.12.0 CPU (~200MB) and compiles `libdjl_torch.so`; expect several minutes.
+
+- [ ] **Step 4: Verify the expected output files exist**
+
+Run: `ls torch-native/djl-src/engines/pytorch/pytorch-native/build/libdjl_torch.so torch-native/djl-src/engines/pytorch/pytorch-native/libtorch/lib/libtorch_cpu.so`
+Expected: both print with no error.
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add torch-native/build.gradle.kts
+git commit -m "Add buildNativeLib task compiling libdjl_torch.so via DJL's build.sh"
+```
+
+(Do not commit the native build outputs themselves — `djl-src/engines/pytorch/pytorch-native/build/` and `libtorch/` are build artifacts. Confirm `.gitignore` excludes them; if not, add `torch-native/djl-src/engines/pytorch/pytorch-native/build/` and `torch-native/djl-src/engines/pytorch/pytorch-native/libtorch/` to the root `.gitignore` and commit that.)
+
+---
+
+### Task 4: Package the jar to match DJL's native-jar layout
+
+**Files:**
+- Modify: `torch-native/build.gradle.kts`
+
+**Interfaces:**
+- Consumes: `buildNativeLib` outputs (Task 3): `.../pytorch-native/build/libdjl_torch.so`, `.../pytorch-native/libtorch/lib/*`.
+- Produces: `build/native-dist/native/lib/pytorch.properties`, `build/native-dist/pytorch/cpu/linux-x86_64/*`, `build/native-dist/torch-native-metadata.properties` — all wired into the `main` source set's resources, so they end up in the jar Task 6/7's tests load.
+
+- [ ] **Step 1: Add the collection, manifest, and metadata tasks**
+
+Add to `torch-native/build.gradle.kts`, right after the `buildNativeLib` task:
+
+```kotlin
+val nativeDistDir = layout.buildDirectory.dir("native-dist")
+val nativeLibTargetPath = "pytorch/cpu/$nativeClassifier"
+
+val collectNativeLibs by tasks.registering(Copy::class) {
+    dependsOn(buildNativeLib)
+    from(pytorchNativeDir.dir("libtorch/lib")) {
+        include("libc10.*", "libgomp*", "libtorch_cpu.*", "libtorch.*")
+        into(nativeLibTargetPath)
+    }
+    from(pytorchNativeDir.dir("build")) {
+        include("libdjl_torch.so")
+        rename("libdjl_torch.so", "$djlVersion-libdjl_torch.so")
+        into(nativeLibTargetPath)
+    }
+    into(nativeDistDir)
+}
+
+val generatePytorchProperties by tasks.registering {
+    dependsOn(collectNativeLibs)
+    val outputFile = nativeDistDir.map { it.file("native/lib/pytorch.properties") }
+    outputs.file(outputFile)
+    doLast {
+        val libDir = nativeDistDir.get().dir(nativeLibTargetPath).asFile
+        val libraries = libDir.listFiles()!!.map { it.name }.sorted().joinToString(",")
+        val file = outputFile.get().asFile
+        file.parentFile.mkdirs()
+        file.writeText(
+            "version=$libtorchVersion\nflavor=cpu\nclassifier=$nativeClassifier\nlibraries=$libraries\n"
+        )
+    }
+}
+
+val generateTorchNativeMetadata by tasks.registering {
+    dependsOn(collectNativeLibs)
+    val outputFile = nativeDistDir.map { it.file("torch-native-metadata.properties") }
+    outputs.file(outputFile)
+    doLast {
+        val file = outputFile.get().asFile
+        file.parentFile.mkdirs()
+        file.writeText(
+            "libtorchVersion=$libtorchVersion\n" +
+                "djlEngineGitRef=v$djlVersion\n" +
+                "cxx11Abi=true\n" +
+                "classifier=$nativeClassifier\n"
+        )
+    }
+}
+
+sourceSets {
+    main {
+        resources.srcDir(nativeDistDir)
+    }
+}
+
+tasks.named("processResources") {
+    dependsOn(generatePytorchProperties, generateTorchNativeMetadata)
+}
+```
+
+- [ ] **Step 2: Build the jar and inspect its contents**
+
+Run: `./gradlew :torch-native:jar && unzip -l torch-native/build/libs/torch-native.jar | grep -E 'pytorch\.properties|libdjl_torch|libtorch_cpu|torch-native-metadata'`
+Expected output includes lines for `native/lib/pytorch.properties`, `pytorch/cpu/linux-x86_64/0.36.0-libdjl_torch.so`, `pytorch/cpu/linux-x86_64/libtorch_cpu.so`, and `torch-native-metadata.properties`.
+
+- [ ] **Step 3: Verify the manifest content is correct**
+
+Run: `unzip -p torch-native/build/libs/torch-native.jar native/lib/pytorch.properties`
+Expected: a `version=2.12.0`, `flavor=cpu`, `classifier=linux-x86_64` line each, and a `libraries=` line listing every file present in `pytorch/cpu/linux-x86_64/` (comma-separated, including `0.36.0-libdjl_torch.so`).
+
+- [ ] **Step 4: Commit**
+
+```bash
+git add torch-native/build.gradle.kts
+git commit -m "Package torch-native jar to mimic DJL's native-jar resource layout"
+```
+
+---
+
+### Task 5: Maven Central publishing configuration
+
+**Files:**
+- Modify: `torch-native/build.gradle.kts`
+
+**Interfaces:**
+- Produces: a configured `maven-publish` + `signing` setup, publishing coordinate `org.measly:torch-native:{libtorchVersion}-{djlVersion}`. Consumed by Task 8 (CI workflow), which supplies real credentials.
+
+- [ ] **Step 1: Add publishing plugins and version**
+
+At the top of `torch-native/build.gradle.kts`, change:
+
+```kotlin
+plugins {
+    `java-library`
+}
+
+group = "org.measly"
+```
+
+to:
+
+```kotlin
+plugins {
+    `java-library`
+    `maven-publish`
+    signing
+}
+
+group = "org.measly"
+val libtorchVersion: String = (project.findProperty("libtorchVersion") as String?) ?: "2.12.0"
+val djlVersion = "0.36.0"
+val nativeClassifier = "linux-x86_64"
+version = "$libtorchVersion-$djlVersion"
+```
+
+Task 3 originally declared `libtorchVersion`, `djlVersion`, and `nativeClassifier` further down the file (right before the `buildNativeLib` task). Delete that later `val libtorchVersion = ...` / `val djlVersion = "0.36.0"` / `val nativeClassifier = "linux-x86_64"` block now that they're declared here instead — a Kotlin script can't declare the same `val` name twice at the same scope. Everything below (`djlSrcDir`, `pytorchNativeDir`, `buildNativeLib`, `collectNativeLibs`, etc.) keeps working unchanged, since these three values are still in top-level script scope, just declared earlier.
+
+- [ ] **Step 2: Add javadoc/sources jars and the publication**
+
+Append to `torch-native/build.gradle.kts`:
+
+```kotlin
+java {
+    withJavadocJar()
+    withSourcesJar()
+}
+
+publishing {
+    publications {
+        create<MavenPublication>("mavenJava") {
+            from(components["java"])
+            artifactId = "torch-native"
+            pom {
+                name.set("Measly Torch Native")
+                description.set(
+                    "Self-built libdjl_torch JNI glue + CPU libtorch runtime, packaged for " +
+                        "DJL's stock native-library discovery, decoupled from DJL's own " +
+                        "pytorch-jni release cadence."
+                )
+                url.set("https://github.com/corey-cole/measly-java-learning")
+                licenses {
+                    license {
+                        name.set("The Apache License, Version 2.0")
+                        url.set("https://www.apache.org/licenses/LICENSE-2.0")
+                    }
+                }
+                developers {
+                    developer {
+                        name.set("Corey Cole")
+                        email.set("corey.cole@gmail.com")
+                    }
+                }
+                scm {
+                    connection.set("scm:git:git@github.com:corey-cole/measly-java-learning.git")
+                    developerConnection.set("scm:git:git@github.com:corey-cole/measly-java-learning.git")
+                    url.set("https://github.com/corey-cole/measly-java-learning")
+                }
+            }
+        }
+    }
+    repositories {
+        maven {
+            name = "sonatypeCentral"
+            url = uri(
+                if (project.hasProperty("snapshot"))
+                    "https://central.sonatype.com/repository/maven-snapshots/"
+                else
+                    "https://ossrh-staging-api.central.sonatype.com/service/local/staging/deploy/maven2/"
+            )
+            credentials {
+                username = findProperty("sonatypeUsername")?.toString()
+                password = findProperty("sonatypePassword")?.toString()
+            }
+        }
+    }
+}
+
+signing {
+    val signingKey = findProperty("signingKey")?.toString()
+    val signingPassword = findProperty("signingPassword")?.toString()
+    isRequired = project.hasProperty("release") || project.hasProperty("snapshot")
+    if (isRequired && signingKey != null && signingPassword != null) {
+        useInMemoryPgpKeys(signingKey, signingPassword)
+        sign(publishing.publications["mavenJava"])
+    }
+}
+```
+
+- [ ] **Step 3: Verify the publication resolves locally, without real credentials**
+
+Run: `./gradlew :torch-native:publishToMavenLocal`
+Expected: `BUILD SUCCESSFUL`. `signing` is inactive (no `-Prelease`/`-Psnapshot`, so `isRequired = false`), so this publishes unsigned to `~/.m2/repository`.
+
+- [ ] **Step 4: Verify the published coordinate and POM**
+
+Run: `find ~/.m2/repository/org/measly/torch-native -type f`
+Expected: files under `~/.m2/repository/org/measly/torch-native/2.12.0-0.36.0/`, including `torch-native-2.12.0-0.36.0.jar`, `torch-native-2.12.0-0.36.0.pom`, `torch-native-2.12.0-0.36.0-javadoc.jar`, `torch-native-2.12.0-0.36.0-sources.jar`.
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add torch-native/build.gradle.kts
+git commit -m "Configure Maven Central publishing for torch-native"
+```
+
+---
+
+### Task 6: Smoke test — stock DJL discovers and loads the packaged library
+
+**Files:**
+- Create: `torch-native/src/test/java/org/measly/torchnative/TorchNativeLoadTest.java`
+- Delete: `torch-native/src/test/java/org/measly/torchnative/PlaceholderTest.java` (superseded)
+
+**Interfaces:**
+- Consumes: `ai.djl.pytorch.jni.PtEngine` (from `ai.djl.pytorch:pytorch-engine`, already a test dependency from Task 1), and the packaged jar's own resources (via the `main` sourceSet's resources, automatically on the test classpath).
+
+- [ ] **Step 1: Remove the placeholder test**
+
+```bash
+git rm torch-native/src/test/java/org/measly/torchnative/PlaceholderTest.java
+```
+
+- [ ] **Step 2: Write the smoke test**
+
+`torch-native/src/test/java/org/measly/torchnative/TorchNativeLoadTest.java`:
+
+```java
+package org.measly.torchnative;
+
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import ai.djl.engine.Engine;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import org.junit.jupiter.api.Test;
+
+class TorchNativeLoadTest {
+
+    @Test
+    void engineLoadsFromPackagedTorchNativeJar() {
+        // Public SPI entry point — PtEngine.newInstance() itself is package-private.
+        // pytorch-engine registers PtEngineProvider via META-INF/services, so this
+        // resolves to PtEngine without any direct dependency on its internal package.
+        Engine engine = Engine.getEngine("PyTorch");
+
+        assertTrue(engine.getVersion().startsWith("2.12.0"));
+
+        Path cacheDir = Path.of(System.getProperty("user.home"), ".djl.ai", "pytorch");
+        Path installedDir = cacheDir.resolve("2.12.0-cpu-linux-x86_64");
+        assertTrue(
+                Files.exists(installedDir.resolve("libtorch.so")),
+                "expected libtorch.so extracted into " + installedDir);
+        assertTrue(
+                Files.exists(installedDir.resolve("0.36.0-libdjl_torch.so")),
+                "expected 0.36.0-libdjl_torch.so extracted into " + installedDir);
+    }
+}
+```
+
+- [ ] **Step 3: Run the test**
+
+Run: `./gradlew :torch-native:test --tests org.measly.torchnative.TorchNativeLoadTest`
+Expected: `BUILD SUCCESSFUL`, one test passing. If it fails with `UnsatisfiedLinkError`, re-check the CXX11 ABI flag used in Task 3's `buildNativeLib` invocation matches the libtorch distribution downloaded (`cxx11-abi` variant) — an ABI mismatch is the most common failure here.
+
+- [ ] **Step 4: Commit**
+
+```bash
+git add torch-native/src/test/java/org/measly/torchnative/TorchNativeLoadTest.java torch-native/src/test/java/org/measly/torchnative/PlaceholderTest.java
+git commit -m "Add smoke test verifying stock DJL loads the packaged torch-native jar"
+```
+
+---
+
+### Task 7: Integration test — real inference, no network dependency
+
+**Files:**
+- Create: `torch-native/src/test/resources/models/add_one/add_one.pt`
+- Create: `torch-native/src/test/java/org/measly/torchnative/AddOneModelIntegrationTest.java`
+
+**Interfaces:**
+- Consumes: `ai.djl.Model`, `ai.djl.inference.Predictor`, `ai.djl.translate.Translator`, `ai.djl.ndarray.NDList`, `ai.djl.ndarray.NDManager` (all from `ai.djl:api`, already a test dependency).
+
+- [ ] **Step 1: Generate a trivial TorchScript model**
+
+This requires a Python environment with `torch` installed (`pip install torch`, matching version 2.12.0 if available, otherwise any recent 2.x — the model is a trivial scripted `x + 1`, not sensitive to the exact torch version).
+
+Run:
+
+```bash
+mkdir -p torch-native/src/test/resources/models/add_one
+python3 - <<'EOF'
+import torch
+
+class AddOne(torch.nn.Module):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x + 1.0
+
+scripted = torch.jit.script(AddOne())
+scripted.save("torch-native/src/test/resources/models/add_one/add_one.pt")
+EOF
+```
+
+Expected: `torch-native/src/test/resources/models/add_one/add_one.pt` exists.
+
+- [ ] **Step 2: Write the integration test**
+
+`torch-native/src/test/java/org/measly/torchnative/AddOneModelIntegrationTest.java`:
+
+```java
+package org.measly.torchnative;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+
+import ai.djl.Model;
+import ai.djl.inference.Predictor;
+import ai.djl.ndarray.NDArray;
+import ai.djl.ndarray.NDList;
+import ai.djl.ndarray.NDManager;
+import ai.djl.translate.Batchifier;
+import ai.djl.translate.NoopTranslator;
+import java.nio.file.Path;
+import org.junit.jupiter.api.Test;
+
+class AddOneModelIntegrationTest {
+
+    @Test
+    void predictsWithoutAnyNetworkCall() throws Exception {
+        Path modelDir = Path.of("src/test/resources/models/add_one");
+        try (Model model = Model.newInstance("add_one");
+                NDManager manager = model.getNDManager()) {
+            model.load(modelDir);
+
+            try (Predictor<NDList, NDList> predictor =
+                    model.newPredictor(new NoopTranslator(Batchifier.STACK))) {
+                NDArray input = manager.create(new float[] {1.0f, 2.0f, 3.0f});
+                NDList output = predictor.predict(new NDList(input));
+
+                float[] result = output.singletonOrThrow().toFloatArray();
+                assertEquals(2.0f, result[0], 1e-6);
+                assertEquals(3.0f, result[1], 1e-6);
+                assertEquals(4.0f, result[2], 1e-6);
+            }
+        }
+    }
+}
+```
+
+- [ ] **Step 3: Run the test with a black-holed network proxy, to prove no download happens**
+
+Run: `./gradlew :torch-native:test --tests org.measly.torchnative.AddOneModelIntegrationTest -Dhttps.proxyHost=127.0.0.1 -Dhttps.proxyPort=1 -Dhttp.proxyHost=127.0.0.1 -Dhttp.proxyPort=1`
+Expected: `BUILD SUCCESSFUL`. Any accidental fallback to `publish.djl.ai` or `download.pytorch.org` would fail fast with a connection-refused error through the black-holed proxy (port 1 has nothing listening), so a pass here proves the DJL cache dir populated by Task 6 (or freshly extracted from the classpath manifest) satisfied everything without a real network call.
+
+- [ ] **Step 4: Commit**
+
+```bash
+git add torch-native/src/test/resources/models/add_one/add_one.pt torch-native/src/test/java/org/measly/torchnative/AddOneModelIntegrationTest.java
+git commit -m "Add network-free integration test running real inference through torch-native"
+```
+
+---
+
+### Task 8: CI release workflow
+
+**Files:**
+- Create: `.github/workflows/torch-native-release.yml`
+
+**Interfaces:**
+- Consumes: `./gradlew :torch-native:build :torch-native:publish` (Tasks 1–5's Gradle wiring), and repository secrets `SONATYPE_USERNAME`, `SONATYPE_PASSWORD`, `SIGNING_KEY`, `SIGNING_PASSWORD`.
+
+- [ ] **Step 1: Write the workflow**
+
+`.github/workflows/torch-native-release.yml`:
+
+```yaml
+name: torch-native release
+
+on:
+  workflow_dispatch:
+    inputs:
+      libtorchVersion:
+        description: "libtorch CPU version to build against"
+        required: true
+        default: "2.12.0"
+  push:
+    tags:
+      - "torch-native-v*"
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: "17"
+          distribution: "temurin"
+
+      - name: Install native build prerequisites
+        run: sudo apt-get update && sudo apt-get install -y locales cmake curl unzip software-properties-common g++
+
+      - name: Resolve libtorch version
+        id: version
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "libtorchVersion=${{ inputs.libtorchVersion }}" >> "$GITHUB_OUTPUT"
+          else
+            # tag format: torch-native-v<libtorchVersion>-<djlVersion>, e.g. torch-native-v2.12.0-0.36.0
+            TAG="${GITHUB_REF_NAME#torch-native-v}"
+            echo "libtorchVersion=${TAG%-*}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build and test
+        run: ./gradlew :torch-native:build -PlibtorchVersion=${{ steps.version.outputs.libtorchVersion }}
+
+      - name: Publish to Sonatype Central
+        run: ./gradlew :torch-native:publish -PlibtorchVersion=${{ steps.version.outputs.libtorchVersion }} -Prelease
+        env:
+          ORG_GRADLE_PROJECT_sonatypeUsername: ${{ secrets.SONATYPE_USERNAME }}
+          ORG_GRADLE_PROJECT_sonatypePassword: ${{ secrets.SONATYPE_PASSWORD }}
+          ORG_GRADLE_PROJECT_signingKey: ${{ secrets.SIGNING_KEY }}
+          ORG_GRADLE_PROJECT_signingPassword: ${{ secrets.SIGNING_PASSWORD }}
+```
+
+- [ ] **Step 2: Verify the workflow YAML is well-formed**
+
+Run: `python3 -c "import yaml; yaml.safe_load(open('.github/workflows/torch-native-release.yml'))"`
+Expected: no output, exit code 0 (a YAML parse error would raise and print a traceback).
+
+- [ ] **Step 3: Commit**
+
+```bash
+git add .github/workflows/torch-native-release.yml
+git commit -m "Add CI release workflow for torch-native"
+```
+
+- [ ] **Step 4: Document the required repository secrets**
+
+This step has no file changes — it's a manual action for you (Corey), not something the executing engineer can do: add `SONATYPE_USERNAME`, `SONATYPE_PASSWORD`, `SIGNING_KEY` (ASCII-armored PGP private key), and `SIGNING_PASSWORD` as repository secrets in GitHub before the first tag push. Flag this to the user when this task completes; do not attempt to set secrets programmatically.
