@@ -735,31 +735,28 @@ git commit -m "Add network-free integration test running real inference through 
 
 ---
 
-### Task 8: CI release workflow
+### Task 8: CI release + PR-gating CI workflows
 
 This mirrors `djl-iree-engine`'s actual, working `.github/workflows/publish.yml` and `native-build-job.yml` (a sibling org repo, verified from a local checkout), not an independently-designed workflow — same Maven Central publish mechanics (Task 5's `com.vanniktech.maven.publish`, already-provisioned org-level secrets), same `actions/setup-java` version/distribution, and the same pattern for running a native compile step inside a pinned container image: a plain `docker run` against an image referenced from a checked-in pin file, not a job-level `container:` key. `djl-iree-engine`'s own pinned image (`.engine-build-image`, resolving to `ghcr.io/measly-java-learning/engine-build@sha256:...`) is IREE-specific and not reused here — torch-native gets its own image, pinned the same way.
 
-**Prerequisite — outside this plan:** the workflow below runs `build.sh` inside a purpose-built container image, `torch-native-builder`, that does not yet exist. Provisioning it is out of scope for this plan (it belongs in `https://github.com/measly-java-learning/base-docker-images`, mirroring wherever `engine-build` itself is built), but here is exactly what it needs to contain:
+**Prerequisite — outside this plan:** both workflows below run `build.sh` inside a purpose-built container image, `torch-native-builder`, that does not yet exist. Provisioning it is out of scope for this plan (it belongs in `https://github.com/measly-java-learning/base-docker-images`, mirroring wherever `engine-build` itself is built), but here is exactly what it needs to contain — checked directly against `build.sh`'s and `CMakeLists.txt`'s actual requirements, not assumed:
 
 - **Base:** `quay.io/pypa/manylinux_2_28_x86_64` (AlmaLinux 8, glibc 2.28 — see the design doc's "glibc Compatibility" section for why).
-- **A JDK** — any recent LTS is fine; it's only used inside `build.sh` to run `javac -h` for JNI header generation, never to run Gradle (Gradle runs on the host runner with JDK 17 via `actions/setup-java`, matching `djl-iree-engine`'s split — their own container image actually carries Corretto **8** for exactly this reason).
-- Confirm these are present (likely already bundled in `manylinux_2_28` since it's built for compiling Python C-extension wheels, but verify rather than assume): `cmake`, `gcc-c++`, `curl`, `unzip`, `git`. If any are missing from the base image, add them via `dnf install -y`.
-- Once published, pin it by **digest** (not a floating tag) in a checked-in `.torch-native-builder-image` file at the repo root — same convention as `djl-iree-engine`'s `.engine-build-image` — so Step 1 below has something concrete to resolve. Until that file exists with a real digest, this task's workflow can be written and committed, but will fail at the `docker run` step when it actually runs.
+- **`cmake`, `gcc-c++`, `make`** — `CMakeLists.txt` sets `CXX_STANDARD 17` and, based on the local build's output, uses CMake's default "Unix Makefiles" generator (`[NN%] Building CXX object ...`-style output), not Ninja — `make` needs to be explicit in the image, not assumed to come bundled with `gcc-c++`/`cmake`.
+- **`curl`, `git`** — `unzip` is *not* actually needed: `build.sh`'s own internal libtorch download pipes straight into `jar xv` (`curl -s "..." | jar xv`), never calls `unzip`. (Our own Gradle-side zip cache — see below — makes this path largely moot anyway, but the image should still have `curl`/`git` for `build.sh`'s own fallback and for `git apply` if the patch step ever needs to run inside the container.)
+- **A JDK** — any recent LTS is fine; it's only used inside `build.sh` to run `javac -h` for JNI header generation, and by CMake's `find_package(JNI REQUIRED)` to locate `jni.h`/`jni_md.h`. **`JAVA_HOME` must be discoverable inside the container** — `FindJNI` needs it, and this was exactly what made the local build work (an explicitly exported `JAVA_HOME`). The workflows below derive it dynamically from whatever `javac` is on the container's `PATH`, so the image doesn't need to fix `JAVA_HOME` at a specific path itself, but it does need `javac` on `PATH`.
+- `djl/utils.h`, required by `CMakeLists.txt` (`find_path(UTILS_INCLUDE_DIR ...)`), is **not** an image requirement — it comes from the full DJL submodule checkout (`api/src/main/native`), already present since `git submodule add` clones the whole repo, not a sparse subset.
+- Once published, pin it by **digest** (not a floating tag) in a checked-in `.torch-native-builder-image` file at the repo root — same convention as `djl-iree-engine`'s `.engine-build-image` — so Step 1 below has something concrete to resolve. Until that file exists with a real digest, these workflows can be written and committed, but will fail at the `docker run` step when they actually run.
 
-**Two workflows, not one.** The rest of the org's tag-triggered release workflows (`djl-iree-engine`, `iree-runtime-dist`, `executorch-runtime-dist`) never accept a `workflow_dispatch` on the publish path at all — a real release is always a deliberate tag push, nothing else. Discussed at length and confirmed: match that exactly for the actual publish path, but add a *separate* workflow that can be dispatched manually to exercise the native build + Gradle build/test — never the publish step — so the pipeline (including the as-yet-unbuilt container image) can be proven out without any tag or any live-publish risk.
+**Two workflows, not one — and neither runs the whole build inside the container.** The rest of the org's tag-triggered release workflows (`djl-iree-engine`, `iree-runtime-dist`, `executorch-runtime-dist`) never accept a `workflow_dispatch` on the publish path at all — a real release is always a deliberate tag push, nothing else. Match that for `torch-native-release.yml`. Separately, `torch-native-ci.yml` runs on every push to `main`, every pull request, and manual dispatch — mirroring `djl-iree-engine`'s `native-build.yml` — so a PR actually gets a real build+test result instead of relying on "if it compiles it works." It never has a publish step at all, not even a disabled one.
+
+Within *both* workflows, only the actual native compile happens inside the pinned container. `fetchLibtorchZip`, `extractLibtorchZip`, and `patchDjlBuildScript` (Task 3's `git apply`-based fix for DJL's `build.sh` version-regex bug) only need JDK/Gradle, not the container's C++ toolchain, so they run on the plain host runner *before* the `docker run` step — otherwise the container would run `build.sh` raw and unpatched, hitting the exact PT_VERSION regex bug Task 3 fixed, and never touching the host-side zip cache.
 
 **Tag format carries a release-attempt marker**, matching the org's pkgrev convention (`iree-runtime-dist` tags like `v3.11.0-1`, `v3.11.0-2`, ...; `executorch-runtime-dist` the same) rather than a bare `torch-native-v{libtorchVersion}-{djlVersion}`: `torch-native-v{libtorchVersion}-{djlVersion}-{releaseAttempt}`, e.g. `torch-native-v2.12.0-0.36.0-1`. A retry after a failed release (Central never saw the first attempt, or it did and the result needs fixing) pushes `torch-native-v2.12.0-0.36.0-2` — never reuses or force-pushes the first tag. This is deliberately unoptimized (some tags will represent attempts that never actually reached Central) in favor of matching the rest of the org exactly.
 
-**Prerequisite — outside this plan:** the release workflow runs `build.sh` inside a purpose-built container image, `torch-native-builder`, that does not yet exist. Provisioning it is out of scope for this plan (it belongs in `https://github.com/measly-java-learning/base-docker-images`, mirroring wherever `engine-build` itself is built), but here is exactly what it needs to contain:
-
-- **Base:** `quay.io/pypa/manylinux_2_28_x86_64` (AlmaLinux 8, glibc 2.28 — see the design doc's "glibc Compatibility" section for why).
-- **A JDK** — any recent LTS is fine; it's only used inside `build.sh` to run `javac -h` for JNI header generation, never to run Gradle (Gradle runs on the host runner with JDK 17 via `actions/setup-java`, matching `djl-iree-engine`'s split — their own container image actually carries Corretto **8** for exactly this reason).
-- Confirm these are present (likely already bundled in `manylinux_2_28` since it's built for compiling Python C-extension wheels, but verify rather than assume): `cmake`, `gcc-c++`, `curl`, `unzip`, `git`. If any are missing from the base image, add them via `dnf install -y`.
-- Once published, pin it by **digest** (not a floating tag) in a checked-in `.torch-native-builder-image` file at the repo root — same convention as `djl-iree-engine`'s `.engine-build-image` — so Step 1 below has something concrete to resolve. Until that file exists with a real digest, this task's workflows can be written and committed, but will fail at the `docker run` step when they actually run.
-
 **Files:**
 - Create: `.github/workflows/torch-native-release.yml`
-- Create: `.github/workflows/torch-native-dry-run.yml`
+- Create: `.github/workflows/torch-native-ci.yml`
 - Create: `.torch-native-builder-image` (placeholder content until the image above is published — see Step 1)
 
 **Interfaces:**
@@ -820,20 +817,6 @@ jobs:
           echo "libtorchVersion=$LIBTORCH_VERSION" >> "$GITHUB_OUTPUT"
           echo "releaseAttempt=$RELEASE_ATTEMPT" >> "$GITHUB_OUTPUT"
 
-      - name: Resolve the pinned builder image
-        run: echo "TORCH_NATIVE_BUILDER_IMAGE=$(cat .torch-native-builder-image)" >> "$GITHUB_ENV"
-
-      # Native compile only — no Gradle/JVM in this container. Matches djl-iree-engine's
-      # native-build-job.yml pattern: docker run against a pinned image, not a job-level
-      # `container:` key, so the surrounding steps stay on the plain host runner.
-      - name: Build libdjl_torch.so inside the pinned builder image
-        run: |
-          docker run --rm \
-            -v ${{ github.workspace }}:/workspace \
-            -w /workspace/torch-native/djl-src/engines/pytorch/pytorch-native \
-            "${TORCH_NATIVE_BUILDER_IMAGE}" \
-            /bin/bash build.sh ${{ steps.version.outputs.libtorchVersion }} cpu cxx11 x86_64
-
       - name: Set up JDK 17
         uses: actions/setup-java@v5.6.0
         with:
@@ -843,20 +826,53 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v6
 
-      # buildNativeLib (and its fetchLibtorchZip/extractLibtorchZip dependencies) already ran
-      # inside the container above; exclude them here so Gradle packages/publishes what's
-      # already on disk instead of trying to re-run build.sh outside the container.
+      # Fetch/extract/patch only need JDK+Gradle, not the container's C++ toolchain — run them
+      # on the host so the container step below (which DOES need the toolchain) finds
+      # build.sh already patched and libtorch/ already populated, matching local dev.
+      - name: Fetch, extract, and patch (host-side prep for the native build)
+        run: >-
+          ./gradlew :torch-native:extractLibtorchZip :torch-native:patchDjlBuildScript
+          -PlibtorchVersion=${{ steps.version.outputs.libtorchVersion }}
+
+      - name: Resolve the pinned builder image
+        run: echo "TORCH_NATIVE_BUILDER_IMAGE=$(cat .torch-native-builder-image)" >> "$GITHUB_ENV"
+
+      # Native compile only — no Gradle/JVM orchestration in this container. Matches
+      # djl-iree-engine's native-build-job.yml pattern: docker run against a pinned image, not
+      # a job-level `container:` key. --user matches the host UID/GID so files the container
+      # writes stay writable by the later host-side Gradle steps — root-owned output from a
+      # docker-run native build is a known trap (see djl-iree-engine's CONTRIBUTING.md on the
+      # same issue with its own native scripts). JAVA_HOME is derived from whatever JDK the
+      # image actually has on PATH, since the image spec only requires "a JDK", not a fixed
+      # path.
+      - name: Build libdjl_torch.so inside the pinned builder image
+        run: |
+          docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            -v ${{ github.workspace }}:/workspace \
+            -w /workspace/torch-native/djl-src/engines/pytorch/pytorch-native \
+            "${TORCH_NATIVE_BUILDER_IMAGE}" \
+            /bin/bash -c '
+              export JAVA_HOME="$(dirname "$(dirname "$(readlink -f "$(command -v javac)")")")"
+              bash build.sh ${{ steps.version.outputs.libtorchVersion }} cpu cxx11 x86_64
+            '
+
+      # buildNativeLib/extractLibtorchZip/fetchLibtorchZip/patchDjlBuildScript all already ran
+      # above (host-side prep + the container compile); exclude them here so Gradle packages
+      # what's already on disk instead of trying to redo any of it.
       - name: Build, test, and package
         run: >-
           ./gradlew :torch-native:build
-          -x :torch-native:buildNativeLib -x :torch-native:extractLibtorchZip -x :torch-native:fetchLibtorchZip
+          -x :torch-native:buildNativeLib -x :torch-native:extractLibtorchZip
+          -x :torch-native:fetchLibtorchZip -x :torch-native:patchDjlBuildScript
           -PlibtorchVersion=${{ steps.version.outputs.libtorchVersion }}
           -PreleaseAttempt=${{ steps.version.outputs.releaseAttempt }}
 
       - name: Publish and release to Maven Central
         run: >-
           ./gradlew :torch-native:publishAndReleaseToMavenCentral
-          -x :torch-native:buildNativeLib -x :torch-native:extractLibtorchZip -x :torch-native:fetchLibtorchZip
+          -x :torch-native:buildNativeLib -x :torch-native:extractLibtorchZip
+          -x :torch-native:fetchLibtorchZip -x :torch-native:patchDjlBuildScript
           -PlibtorchVersion=${{ steps.version.outputs.libtorchVersion }}
           -PreleaseAttempt=${{ steps.version.outputs.releaseAttempt }}
         env:
@@ -866,18 +882,22 @@ jobs:
           ORG_GRADLE_PROJECT_signingInMemoryKeyPassword: ${{ secrets.ORG_GRADLE_PROJECT_SIGNINGINMEMORYKEYPASSWORD }}
 ```
 
-- [ ] **Step 3: Write the dry-run workflow (manual trigger, never publishes)**
+- [ ] **Step 3: Write the CI workflow (push/PR/manual — build and test, never publishes)**
 
-`.github/workflows/torch-native-dry-run.yml`:
+`.github/workflows/torch-native-ci.yml`:
 
 ```yaml
-name: torch-native dry run
+name: torch-native CI
 
 on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
   workflow_dispatch:
     inputs:
       libtorchVersion:
-        description: "libtorch CPU version to build against (dry run — never published)"
+        description: "libtorch CPU version to build against"
         required: true
         default: "2.12.0"
 
@@ -890,16 +910,16 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Resolve the pinned builder image
-        run: echo "TORCH_NATIVE_BUILDER_IMAGE=$(cat .torch-native-builder-image)" >> "$GITHUB_ENV"
-
-      - name: Build libdjl_torch.so inside the pinned builder image
+      # inputs.libtorchVersion is only populated on a workflow_dispatch trigger; push/PR fall
+      # through to the same default build.gradle.kts itself uses.
+      - name: Resolve libtorch version
+        id: version
         run: |
-          docker run --rm \
-            -v ${{ github.workspace }}:/workspace \
-            -w /workspace/torch-native/djl-src/engines/pytorch/pytorch-native \
-            "${TORCH_NATIVE_BUILDER_IMAGE}" \
-            /bin/bash build.sh ${{ inputs.libtorchVersion }} cpu cxx11 x86_64
+          if [ -n "${{ inputs.libtorchVersion }}" ]; then
+            echo "libtorchVersion=${{ inputs.libtorchVersion }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "libtorchVersion=2.12.0" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Set up JDK 17
         uses: actions/setup-java@v5.6.0
@@ -910,27 +930,52 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v6
 
-      # Stops at `build` (compile + package + test) — this workflow has no publish step at
-      # all, not even a disabled one, so there is no path from a manual dispatch to Central.
+      - name: Fetch, extract, and patch (host-side prep for the native build)
+        run: >-
+          ./gradlew :torch-native:extractLibtorchZip :torch-native:patchDjlBuildScript
+          -PlibtorchVersion=${{ steps.version.outputs.libtorchVersion }}
+
+      - name: Resolve the pinned builder image
+        run: echo "TORCH_NATIVE_BUILDER_IMAGE=$(cat .torch-native-builder-image)" >> "$GITHUB_ENV"
+
+      - name: Build libdjl_torch.so inside the pinned builder image
+        run: |
+          docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            -v ${{ github.workspace }}:/workspace \
+            -w /workspace/torch-native/djl-src/engines/pytorch/pytorch-native \
+            "${TORCH_NATIVE_BUILDER_IMAGE}" \
+            /bin/bash -c '
+              export JAVA_HOME="$(dirname "$(dirname "$(readlink -f "$(command -v javac)")")")"
+              bash build.sh ${{ steps.version.outputs.libtorchVersion }} cpu cxx11 x86_64
+            '
+
+      # No publish step at all, not even a disabled one — there is no path from any trigger
+      # of this workflow (push, PR, or manual dispatch) to Central.
       - name: Build, test, and package
         run: >-
           ./gradlew :torch-native:build
-          -x :torch-native:buildNativeLib -x :torch-native:extractLibtorchZip -x :torch-native:fetchLibtorchZip
-          -PlibtorchVersion=${{ inputs.libtorchVersion }}
+          -x :torch-native:buildNativeLib -x :torch-native:extractLibtorchZip
+          -x :torch-native:fetchLibtorchZip -x :torch-native:patchDjlBuildScript
+          -PlibtorchVersion=${{ steps.version.outputs.libtorchVersion }}
 ```
 
 - [ ] **Step 4: Verify both workflow YAML files are well-formed**
 
-Run: `python3 -c "import yaml; yaml.safe_load(open('.github/workflows/torch-native-release.yml')); yaml.safe_load(open('.github/workflows/torch-native-dry-run.yml'))"`
+Run: `python3 -c "import yaml; yaml.safe_load(open('.github/workflows/torch-native-release.yml')); yaml.safe_load(open('.github/workflows/torch-native-ci.yml'))"`
 Expected: no output, exit code 0 (a YAML parse error would raise and print a traceback).
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add .github/workflows/torch-native-release.yml .github/workflows/torch-native-dry-run.yml .torch-native-builder-image
-git commit -m "Add tag-only release workflow and a separate manual dry-run workflow for torch-native"
+git add .github/workflows/torch-native-release.yml .github/workflows/torch-native-ci.yml .torch-native-builder-image
+git commit -m "Add tag-only release workflow and a push/PR/manual CI workflow for torch-native"
 ```
 
 - [ ] **Step 6: Flag the outstanding image dependency**
 
-No file changes — tell the user that `.torch-native-builder-image` currently holds a placeholder digest and both workflows will fail at the `docker run` step until `torch-native-builder` is actually published in `base-docker-images` and the real digest is filled in. The org-level Maven Central secrets already exist (confirmed via `djl-iree-engine`), so nothing else is outstanding for this task.
+No file changes — tell the user that `.torch-native-builder-image` currently holds a placeholder digest and both workflows will fail at the `docker run` step until `torch-native-builder` is actually published in `base-docker-images` and the real digest is filled in. The org-level Maven Central secrets already exist (confirmed via `djl-iree-engine`), so nothing else is outstanding for that part.
+
+- [ ] **Step 7: Flag the outstanding branch-protection setup**
+
+No file changes — this is a GitHub repo-settings action, not something committable, so it's a manual step for the user: add `torch-native-ci`'s `build-and-test` job as a required status check on `main` (Settings → Branches → branch protection rule), so a PR without a green CI run can't be merged. Without this, `torch-native-ci.yml` running on every PR is only informative, not actually gating — the concern that motivated adding it in the first place.

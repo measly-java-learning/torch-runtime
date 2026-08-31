@@ -332,11 +332,13 @@ imports anything from this project's packages.
   `torch-native-v{libtorchVersion}-{djlVersion}-{releaseAttempt}` (e.g.
   `torch-native-v2.12.0-0.36.0-1`); a retry pushes a new tag with the
   next `releaseAttempt`, never reuses or force-pushes a prior one. A
-  separate, non-publishing workflow accepts manual dispatch for build/test
-  verification (see Task 8's dry-run workflow) — the pipeline can be
-  proven out without any tag or any live-publish risk. Per "Multi-Version
-  Support" above, each libtorch version is its own build/publish — CI
-  does not need to produce every supported version in one run.
+  separate, non-publishing CI workflow runs on every push to `main`,
+  every pull request, and manual dispatch (see Task 8's `torch-native-ci`
+  workflow) — this is also what gates PRs, since there is no other build
+  or test step running against a proposed change otherwise. Per
+  "Multi-Version Support" above, each libtorch version is its own
+  build/publish — CI does not need to produce every supported version in
+  one run.
 - No active runtime installer/provisioner module: packaging `torch-native`'s
   jar to match DJL's own native-jar resource layout is sufficient for
   stock DJL code to discover, extract, and load everything automatically.
