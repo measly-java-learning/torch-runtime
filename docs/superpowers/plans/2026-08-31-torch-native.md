@@ -46,8 +46,10 @@ Persist this for the rest of the session (all later steps in this plan assume `J
 
 - [ ] **Step 2: Remove the placeholder modules**
 
+`api/` and `runtime/` are currently untracked (never committed — check with `git status` if unsure), so this is a plain filesystem removal, not `git rm`:
+
 ```bash
-git rm -r api runtime
+rm -rf api runtime
 ```
 
 - [ ] **Step 3: Add DJL version catalog entries**
@@ -77,7 +79,7 @@ plugins {
     id("org.gradle.toolchains.foojay-resolver-convention") version "1.0.0"
 }
 
-rootProject.name = "measly-java-learning"
+rootProject.name = "torch-runtime"
 include("torch-native")
 ```
 
@@ -473,7 +475,7 @@ publishing {
                         "DJL's stock native-library discovery, decoupled from DJL's own " +
                         "pytorch-jni release cadence."
                 )
-                url.set("https://github.com/corey-cole/measly-java-learning")
+                url.set("https://github.com/measly-java-learning/torch-runtime")
                 licenses {
                     license {
                         name.set("The Apache License, Version 2.0")
@@ -487,9 +489,9 @@ publishing {
                     }
                 }
                 scm {
-                    connection.set("scm:git:git@github.com:corey-cole/measly-java-learning.git")
-                    developerConnection.set("scm:git:git@github.com:corey-cole/measly-java-learning.git")
-                    url.set("https://github.com/corey-cole/measly-java-learning")
+                    connection.set("scm:git:git@github.com:measly-java-learning/torch-runtime.git")
+                    developerConnection.set("scm:git:git@github.com:measly-java-learning/torch-runtime.git")
+                    url.set("https://github.com/measly-java-learning/torch-runtime")
                 }
             }
         }
