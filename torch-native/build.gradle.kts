@@ -65,10 +65,24 @@ val fetchLibtorchZip by tasks.registering {
 val extractLibtorchZip by tasks.registering(Copy::class) {
     dependsOn(fetchLibtorchZip)
     val libtorchDir = pytorchNativeDir.dir("libtorch").asFile
+    val versionMarker = File(libtorchDir, ".torch-native-version")
+    val version = libtorchVersion
     from(zipTree(File(libtorchZipCacheDir, libtorchZipFileName)))
     into(pytorchNativeDir)
     outputs.dir(libtorchDir)
-    onlyIf { !libtorchDir.exists() }
+    onlyIf {
+        !libtorchDir.exists() || !versionMarker.exists() || versionMarker.readText() != version
+    }
+    doFirst {
+        // version mismatch (or dir missing): wipe so no stale libs survive the re-extract
+        if (libtorchDir.exists()) {
+            libtorchDir.deleteRecursively()
+        }
+    }
+    doLast {
+        versionMarker.parentFile.mkdirs()
+        versionMarker.writeText(version)
+    }
 }
 
 val patchDjlBuildScript by tasks.registering {
