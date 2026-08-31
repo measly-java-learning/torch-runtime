@@ -87,18 +87,32 @@ val extractLibtorchZip by tasks.registering(Copy::class) {
     }
 }
 
-val patchDjlBuildScript by tasks.registering {
-    val buildScript = pytorchNativeDir.dir("build.sh").asFile
-    doLast {
-        val original = buildScript.readText()
-        val patched = original.replace("""=~ ^(2.1.*)$""", """=~ ^2\.1\.""")
-        if (patched != original) {
-            buildScript.writeText(patched)
-            logger.lifecycle("Patched build.sh PT_VERSION regex for libtorch 2.1x prefix-match bug")
-        } else {
-            logger.lifecycle("build.sh PT_VERSION regex already patched")
-        }
-    }
+val patchDjlBuildScript by tasks.registering(Exec::class) {
+    // Applied via `git apply` against a checked-in patch file (torch-native/patches/), not a
+    // hand-rolled string replace: this fails loudly if DJL's build.sh changes in a way that
+    // no longer matches the patch context, instead of silently doing nothing. Idempotent —
+    // `--reverse --check` detects an already-patched tree and skips re-applying.
+    // Working dir must be the submodule root: the patch's paths (engines/pytorch/...) are
+    // relative to djl-src/, not pytorchNativeDir (which already IS engines/pytorch/pytorch-native).
+    workingDir = djlSrcDir.asFile
+    val patchFile = layout.projectDirectory.file("patches/0001-fix-pt-version-regex-for-2.1x-prefix-match.patch")
+    commandLine(
+        "bash", "-c",
+        """
+        set -euo pipefail
+        if git apply --reverse --check "$1"; then
+            echo "build.sh PT_VERSION regex already patched"
+        elif git apply --check "$1"; then
+            git apply "$1"
+            echo "Patched build.sh PT_VERSION regex for libtorch 2.1x prefix-match bug"
+        else
+            echo "ERROR: $1 does not apply to build.sh — DJL's build.sh may have changed upstream" >&2
+            exit 1
+        fi
+        """.trimIndent(),
+        "--",
+        patchFile.asFile.absolutePath,
+    )
 }
 
 val buildNativeLib by tasks.registering(Exec::class) {

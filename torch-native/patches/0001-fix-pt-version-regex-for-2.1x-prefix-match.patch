@@ -1,0 +1,29 @@
+From: torch-native
+Subject: [PATCH] Fix PT_VERSION regex false-matching libtorch 2.1x+ as 2.1.x
+
+DJL's build.sh special-cases libtorch 1.13.1/2.0.1/2.1.x with
+PT_VERSION=V1_13_X for an older API-compatibility code path. The bash
+regex `^(2.1.*)$` has an unescaped dot, so `.` matches any character —
+it ends up matching any version starting with "2", a "1" two
+characters later, e.g. "2.12.0", "2.100.0", not just the intended
+"2.1.x" family. That misroutes libtorch 2.12.0 (this project's target)
+onto the old-API code path, breaking the CMake build.
+
+Escaping the dot and anchoring on a trailing separator (`^2\.1\.`)
+restores the intended "2.1.x only" match without the false positive.
+
+Upstream: not yet filed against deepjavalibrary/djl as of 2026-08-31.
+
+diff --git a/engines/pytorch/pytorch-native/build.sh b/engines/pytorch/pytorch-native/build.sh
+index 612d52e04..d0af0e0a0 100755
+--- a/engines/pytorch/pytorch-native/build.sh
++++ b/engines/pytorch/pytorch-native/build.sh
+@@ -57,7 +57,7 @@ if [[ ! -d "libtorch" ]]; then
+   fi
+ fi
+ 
+-if [[ "$VERSION" == "1.13.1" || "$VERSION" == "2.0.1" || "$VERSION" =~ ^(2.1.*)$ ]]; then
++if [[ "$VERSION" == "1.13.1" || "$VERSION" == "2.0.1" || "$VERSION" =~ ^2\.1\. ]]; then
+   PT_VERSION=V1_13_X
+ fi
+ 
