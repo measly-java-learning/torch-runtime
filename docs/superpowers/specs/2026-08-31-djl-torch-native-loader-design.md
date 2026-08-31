@@ -70,6 +70,9 @@ torch-provisioner/     — Java module, installs native-build output into
 - Vendors DJL's `engines/pytorch/pytorch-engine` native C++ source
   (`djl_torch`), pinned to the `0.36.0` git ref (git submodule) — matching
   the `ai.djl.pytorch:pytorch-engine:0.36.0` API this project depends on.
+- Target libtorch version is a build parameter (e.g. a Gradle property
+  `-PlibtorchVersion=2.12.0`), not hardcoded — see "Multi-Version Support"
+  below.
 - Gradle task locates or downloads the target CPU libtorch distribution:
   - `PYTORCH_LIBRARY_PATH` env var, if set, points at a local libtorch
     install (skip download).
@@ -93,6 +96,34 @@ torch-provisioner/     — Java module, installs native-build output into
   normal dependency rather than requiring a local native build on every
   machine. A local build remains available for development and for
   producing new versions to publish.
+
+---
+
+## Multi-Version Support
+
+Bumping libtorch is expected to be a routine, recurring chore — more
+frequent than any other change to this project — so `torch-native` must
+support multiple published libtorch versions without requiring a design
+change each time:
+
+- Libtorch version is a `torch-native` build parameter, not a hardcoded
+  constant. Each build produces one version; there is no requirement to
+  build or publish multiple versions in the same CI/publish run.
+- Because the Maven coordinate already encodes the libtorch version
+  (`org.measly:torch-native:{libtorchVersion}-{djlVersion}`), multiple
+  libtorch versions coexist naturally as separate published artifacts —
+  no registry or manifest of "supported versions" needs to live in this
+  repo.
+- A consuming application selects its libtorch version the same way it
+  selects any other dependency version: by pinning the `torch-native`
+  coordinate it depends on. `torch-provisioner` has no version-selection
+  logic of its own — it installs whatever `torch-native` artifact is on
+  its classpath.
+- The DJL git ref (`djlVersion`, currently `0.36.0`) and the libtorch
+  version bump independently of each other. A libtorch bump alone does
+  not require re-vendoring the DJL C++ source, only rebuilding
+  `libdjl_torch.so` against the new libtorch and republishing under the
+  new coordinate.
 
 ### `torch-provisioner` (Java)
 
