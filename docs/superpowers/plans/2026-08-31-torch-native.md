@@ -208,10 +208,14 @@ val buildNativeLib by tasks.registering(Exec::class) {
 }
 ```
 
-- [ ] **Step 2: Install native build prerequisites (one-time, local machine / CI image)**
+- [ ] **Step 2: Verify native build prerequisites are already installed**
 
-Run: `sudo apt-get update && sudo apt-get install -y locales cmake curl unzip software-properties-common g++`
-Expected: installs cleanly (this matches DJL's own documented prerequisites in `torch-native/djl-src/engines/pytorch/pytorch-native/README.md`).
+This plan does not install system packages (no `sudo`). Check the tools DJL's `build.sh` requires are already on the machine:
+
+Run: `command -v cmake && command -v curl && command -v unzip && command -v g++ && command -v javac`
+Expected: all five print a path, exit code 0.
+
+If any is missing, stop here and ask the user to install it (matches DJL's documented prerequisites in `torch-native/djl-src/engines/pytorch/pytorch-native/README.md`: `cmake curl unzip g++`, plus a JDK for `javac`) — do not attempt to install packages yourself.
 
 - [ ] **Step 3: Run the native build**
 
