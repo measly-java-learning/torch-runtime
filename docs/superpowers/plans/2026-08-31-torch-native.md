@@ -304,13 +304,26 @@ val generateTorchNativeMetadata by tasks.registering {
     val outputFile = nativeDistDir.map { it.file("torch-native-metadata.properties") }
     outputs.file(outputFile)
     doLast {
+        // Record the actual glibc of the machine that ran buildNativeLib, not an assumed
+        // value — this is 2.28 for the CI container (Task 8) but will reflect whatever a
+        // local dev build's own workstation has, since local builds are never published.
+        val lddOutput = java.io.ByteArrayOutputStream()
+        exec {
+            commandLine("ldd", "--version")
+            standardOutput = lddOutput
+        }
+        val glibcFloor =
+            Regex("""(\d+\.\d+)""").find(lddOutput.toString().lines().first())?.value
+                ?: throw GradleException("Could not parse glibc version from: ${lddOutput}")
+
         val file = outputFile.get().asFile
         file.parentFile.mkdirs()
         file.writeText(
             "libtorchVersion=$libtorchVersion\n" +
                 "djlEngineGitRef=v$djlVersion\n" +
                 "cxx11Abi=true\n" +
-                "classifier=$nativeClassifier\n"
+                "classifier=$nativeClassifier\n" +
+                "glibcFloor=$glibcFloor\n"
         )
     }
 }
@@ -629,11 +642,35 @@ git commit -m "Add network-free integration test running real inference through 
 
 ### Task 8: CI release workflow
 
+**Prerequisite — outside this plan:** the workflow below runs inside a
+purpose-built container image, `torch-native-builder`, that does not yet
+exist. Provisioning it is out of scope for this plan (it belongs in
+`https://github.com/measly-java-learning/base-docker-images`), but here is
+exactly what it needs to contain, so whoever builds it has a concrete spec:
+
+- **Base:** `quay.io/pypa/manylinux_2_28_x86_64` (AlmaLinux 8, glibc 2.28 —
+  see the design doc's "glibc Compatibility" section for why).
+- **JDK 17**, `-devel` variant (needed for `javac`, not just a JRE) —
+  e.g. `dnf install -y java-17-openjdk-devel`. `manylinux_2_28` has no JDK
+  at all; this is the whole reason a custom image is needed rather than the
+  stock `manylinux_2_28` image.
+- Confirm these are present (likely already bundled in `manylinux_2_28`
+  since it's built for compiling Python C-extension wheels, but verify
+  rather than assume): `cmake`, `gcc-c++`, `curl`, `unzip`, `git`. If any
+  are missing from the base image, add them via `dnf install -y`.
+- Tag suggestion: `ghcr.io/measly-java-learning/torch-native-builder:manylinux_2_28-jdk17`
+  (or wherever `base-docker-images` publishes to — update the `container:`
+  reference in Step 1 below to match once the image exists).
+
+Until that image is published, this task's workflow file can be written and
+committed, but the workflow itself will fail at the `container:` pull step
+when it actually runs.
+
 **Files:**
 - Create: `.github/workflows/torch-native-release.yml`
 
 **Interfaces:**
-- Consumes: `./gradlew :torch-native:build :torch-native:publish` (Tasks 1–5's Gradle wiring), and repository secrets `SONATYPE_USERNAME`, `SONATYPE_PASSWORD`, `SIGNING_KEY`, `SIGNING_PASSWORD`.
+- Consumes: `./gradlew :torch-native:build :torch-native:publish` (Tasks 1–5's Gradle wiring), the `torch-native-builder` image described above, and repository secrets `SONATYPE_USERNAME`, `SONATYPE_PASSWORD`, `SIGNING_KEY`, `SIGNING_PASSWORD`.
 
 - [ ] **Step 1: Write the workflow**
 
@@ -656,26 +693,26 @@ on:
 jobs:
   build-and-publish:
     runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/measly-java-learning/torch-native-builder:manylinux_2_28-jdk17
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         with:
           submodules: recursive
 
-      - name: Set up JDK 17
-        uses: actions/setup-java@v4
-        with:
-          java-version: "17"
-          distribution: "temurin"
+      - name: Set JAVA_HOME from the image's installed JDK
+        run: |
+          JAVA_HOME="$(dirname "$(dirname "$(readlink -f "$(command -v javac)")")")"
+          echo "JAVA_HOME=$JAVA_HOME" >> "$GITHUB_ENV"
+          echo "$JAVA_HOME/bin" >> "$GITHUB_PATH"
 
-      - name: Verify JAVA_HOME
+      - name: Verify JAVA_HOME and glibc floor
         run: |
           echo "JAVA_HOME=$JAVA_HOME"
           "$JAVA_HOME/bin/java" -version
           [ "$(command -v javac)" = "$JAVA_HOME/bin/javac" ]
-
-      - name: Install native build prerequisites
-        run: sudo apt-get update && sudo apt-get install -y locales cmake curl unzip software-properties-common g++
+          ldd --version | head -1
 
       - name: Resolve libtorch version
         id: version
@@ -711,6 +748,15 @@ Expected: no output, exit code 0 (a YAML parse error would raise and print a tra
 git add .github/workflows/torch-native-release.yml
 git commit -m "Add CI release workflow for torch-native"
 ```
+
+- [ ] **Step 4: Flag the outstanding image dependency**
+
+No file changes — tell the user that `.github/workflows/torch-native-release.yml`
+depends on the `torch-native-builder` image spec'd at the top of this task,
+which must be provisioned in `base-docker-images` before this workflow can
+run successfully (alongside the secrets called out in the previous task's
+Step 4). Do not attempt to provision that image yourself — it's a separate
+repository and explicitly out of scope for this plan.
 
 - [ ] **Step 4: Document the required repository secrets**
 

@@ -148,14 +148,22 @@ actually needs. Libtorch's own official CPU builds for 2.7 and later target
 a glibc floor of `2.28`.
 
 To avoid raising that floor, the CI build (Task 8 in the implementation
-plan) compiles `libdjl_torch.so` inside a `quay.io/pypa/manylinux_2_28_x86_64`
-container (AlmaLinux 8, glibc 2.28) — not directly on the GitHub-hosted
-runner's own OS. This is the same technique PyPI wheel builders use for
-`manylinux`-tagged wheels, applied here for the same reason: match the
-floor to what the linked native code actually requires, not to whatever the
-build host happens to ship. The resulting glibc floor is recorded in
-`torch-native-metadata.properties` as `glibcFloor=2.28`, alongside the other
-build-provenance fields.
+plan) compiles `libdjl_torch.so` inside a container based on
+`quay.io/pypa/manylinux_2_28_x86_64` (AlmaLinux 8, glibc 2.28) — not
+directly on the GitHub-hosted runner's own OS. This is the same technique
+PyPI wheel builders use for `manylinux`-tagged wheels, applied here for the
+same reason: match the floor to what the linked native code actually
+requires, not to whatever the build host happens to ship. The resulting
+glibc floor is recorded in `torch-native-metadata.properties` as
+`glibcFloor=2.28`, alongside the other build-provenance fields.
+
+`manylinux_2_28` itself has no JDK, so CI actually runs against a derived
+image, `torch-native-builder` (base `manylinux_2_28` + a JDK 17 `-devel`
+package + confirmation that `cmake`/`gcc-c++`/`curl`/`unzip`/`git` are
+present), provisioned separately in
+`https://github.com/measly-java-learning/base-docker-images`. Building that
+image is out of scope for this project's plan — see Task 8's prerequisite
+note for the exact contents it needs.
 
 Local development builds (Task 3, run directly on a developer's own
 workstation) are exempt from this — they're for running this project's own
