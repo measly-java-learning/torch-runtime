@@ -171,12 +171,22 @@ glibc floor is recorded in `torch-native-metadata.properties` as
 `glibcFloor=2.28`, alongside the other build-provenance fields.
 
 `manylinux_2_28` itself has no JDK, so CI actually runs against a derived
-image, `torch-native-builder` (base `manylinux_2_28` + a JDK 17 `-devel`
-package + confirmation that `cmake`/`gcc-c++`/`curl`/`unzip`/`git` are
-present), provisioned separately in
-`https://github.com/measly-java-learning/base-docker-images`. Building that
-image is out of scope for this project's plan — see Task 8's prerequisite
-note for the exact contents it needs.
+image, `torch-native-builder` (base `manylinux_2_28` + a JDK for `build.sh`'s
+own `javac -h` header-generation step, any recent LTS + confirmation that
+`cmake`/`gcc-c++`/`curl`/`unzip`/`git` are present), provisioned separately
+in `https://github.com/measly-java-learning/base-docker-images`. Building
+that image is out of scope for this project's plan — see Task 8's
+prerequisite note for the exact contents it needs.
+
+Following the pattern already established by the sibling org repo
+`djl-iree-engine` (its `engine-build` image, pinned via a checked-in
+`.engine-build-image` digest file), the container is invoked via a plain
+`docker run` against that pinned digest for just the native-compile step —
+not a GitHub Actions job-level `container:` key. Gradle itself runs
+separately, on the plain runner with JDK 17 via `actions/setup-java`, and
+never runs inside the container — the container's JDK exists solely for
+`javac -h`, matching how `djl-iree-engine`'s own container gets by with an
+old Corretto 8.
 
 Local development builds (Task 3, run directly on a developer's own
 workstation) are exempt from this — they're for running this project's own
@@ -305,6 +315,16 @@ imports anything from this project's packages.
 - No active runtime installer/provisioner module: packaging `torch-native`'s
   jar to match DJL's own native-jar resource layout is sufficient for
   stock DJL code to discover, extract, and load everything automatically.
+- Maven Central publishing uses the `com.vanniktech.maven.publish` Gradle
+  plugin, the same mechanism every other `measly-java-learning` artifact
+  uses (verified against the sibling repo `djl-iree-engine`), not a
+  hand-rolled `maven-publish`/`signing` setup. Credentials are already
+  provisioned as **org-level** GitHub Actions secrets
+  (`ORG_GRADLE_PROJECT_MAVENCENTRALUSERNAME`,
+  `ORG_GRADLE_PROJECT_MAVENCENTRALPASSWORD`,
+  `ORG_GRADLE_PROJECT_SIGNINGINMEMORYKEY`,
+  `ORG_GRADLE_PROJECT_SIGNINGINMEMORYKEYPASSWORD`) — nothing new to
+  provision for this part.
 
 ## Follow-ups (not blocking this milestone)
 

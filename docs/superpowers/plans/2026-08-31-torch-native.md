@@ -417,13 +417,25 @@ git commit -m "Package torch-native jar to mimic DJL's native-jar resource layou
 
 ### Task 5: Maven Central publishing configuration
 
+This project publishes the same way every other `measly-java-learning` artifact does — verified directly against `djl-iree-engine`'s `build.gradle.kts` and `.github/workflows/publish.yml` (a sibling org repo, local checkout available) — not a hand-rolled `maven-publish`/`signing` setup. The org standard is the `com.vanniktech.maven.publish` Gradle plugin, publishing through the Sonatype Central Portal, with credentials already provisioned as **org-level** GitHub Actions secrets (`ORG_GRADLE_PROJECT_MAVENCENTRALUSERNAME`, `ORG_GRADLE_PROJECT_MAVENCENTRALPASSWORD`, `ORG_GRADLE_PROJECT_SIGNINGINMEMORYKEY`, `ORG_GRADLE_PROJECT_SIGNINGINMEMORYKEYPASSWORD`) — nothing new needs provisioning for this part.
+
 **Files:**
 - Modify: `torch-native/build.gradle.kts`
+- Modify: `gradle/libs.versions.toml`
 
 **Interfaces:**
-- Produces: a configured `maven-publish` + `signing` setup, publishing coordinate `org.measly:torch-native:{libtorchVersion}-{djlVersion}`. Consumed by Task 8 (CI workflow), which supplies real credentials.
+- Produces: a `com.vanniktech.maven.publish`-configured publication, coordinate `org.measly:torch-native:{libtorchVersion}-{djlVersion}`. Consumed by Task 8 (CI workflow), via the `publishAndReleaseToMavenCentral` task the plugin provides and the org-level secrets above.
 
-- [ ] **Step 1: Add publishing plugins and version**
+- [ ] **Step 1: Add the plugin to the version catalog**
+
+Add a `[plugins]` table to `gradle/libs.versions.toml` (it doesn't have one yet):
+
+```toml
+[plugins]
+maven-publish = { id = "com.vanniktech.maven.publish", version = "0.37.0" }
+```
+
+- [ ] **Step 2: Apply the plugin and set the version**
 
 At the top of `torch-native/build.gradle.kts`, change:
 
@@ -440,8 +452,7 @@ to:
 ```kotlin
 plugins {
     `java-library`
-    `maven-publish`
-    signing
+    alias(libs.plugins.maven.publish)
 }
 
 group = "org.measly"
@@ -453,92 +464,63 @@ version = "$libtorchVersion-$djlVersion"
 
 Task 3 originally declared `libtorchVersion`, `djlVersion`, and `nativeClassifier` further down the file (right before the `buildNativeLib` task). Delete that later `val libtorchVersion = ...` / `val djlVersion = "0.36.0"` / `val nativeClassifier = "linux-x86_64"` block now that they're declared here instead — a Kotlin script can't declare the same `val` name twice at the same scope. Everything below (`djlSrcDir`, `pytorchNativeDir`, `buildNativeLib`, `collectNativeLibs`, etc.) keeps working unchanged, since these three values are still in top-level script scope, just declared earlier.
 
-- [ ] **Step 2: Add javadoc/sources jars and the publication**
+- [ ] **Step 3: Configure the publication**
 
-Append to `torch-native/build.gradle.kts`:
+Append to `torch-native/build.gradle.kts` (this fully replaces the need for a `publishing {}`/`signing {}` block — the plugin owns both):
 
 ```kotlin
-java {
-    withJavadocJar()
-    withSourcesJar()
-}
+mavenPublishing {
+    publishToMavenCentral()
+    signAllPublications()
 
-publishing {
-    publications {
-        create<MavenPublication>("mavenJava") {
-            from(components["java"])
-            artifactId = "torch-native"
-            pom {
-                name.set("Measly Torch Native")
-                description.set(
-                    "Self-built libdjl_torch JNI glue + CPU libtorch runtime, packaged for " +
-                        "DJL's stock native-library discovery, decoupled from DJL's own " +
-                        "pytorch-jni release cadence."
-                )
-                url.set("https://github.com/measly-java-learning/torch-runtime")
-                licenses {
-                    license {
-                        name.set("The Apache License, Version 2.0")
-                        url.set("https://www.apache.org/licenses/LICENSE-2.0")
-                    }
-                }
-                developers {
-                    developer {
-                        name.set("Corey Cole")
-                        email.set("corey.cole@gmail.com")
-                    }
-                }
-                scm {
-                    connection.set("scm:git:git@github.com:measly-java-learning/torch-runtime.git")
-                    developerConnection.set("scm:git:git@github.com:measly-java-learning/torch-runtime.git")
-                    url.set("https://github.com/measly-java-learning/torch-runtime")
-                }
+    coordinates(group.toString(), "torch-native", version.toString())
+
+    pom {
+        name.set("Torch Native")
+        description.set(
+            "Self-built libdjl_torch JNI glue + CPU libtorch runtime, packaged for " +
+                "DJL's stock native-library discovery, decoupled from DJL's own " +
+                "pytorch-jni release cadence."
+        )
+        inceptionYear.set("2026")
+        url.set("https://github.com/measly-java-learning/torch-runtime")
+        licenses {
+            license {
+                name.set("The Apache License, Version 2.0")
+                url.set("http://www.apache.org/licenses/LICENSE-2.0.txt")
             }
         }
-    }
-    repositories {
-        maven {
-            name = "sonatypeCentral"
-            url = uri(
-                if (project.hasProperty("snapshot"))
-                    "https://central.sonatype.com/repository/maven-snapshots/"
-                else
-                    "https://ossrh-staging-api.central.sonatype.com/service/local/staging/deploy/maven2/"
-            )
-            credentials {
-                username = findProperty("sonatypeUsername")?.toString()
-                password = findProperty("sonatypePassword")?.toString()
+        developers {
+            developer {
+                id.set("corey-cole")
+                name.set("Corey Cole")
+                url.set("https://github.com/corey-cole")
             }
         }
-    }
-}
-
-signing {
-    val signingKey = findProperty("signingKey")?.toString()
-    val signingPassword = findProperty("signingPassword")?.toString()
-    isRequired = project.hasProperty("release") || project.hasProperty("snapshot")
-    if (isRequired && signingKey != null && signingPassword != null) {
-        useInMemoryPgpKeys(signingKey, signingPassword)
-        sign(publishing.publications["mavenJava"])
+        scm {
+            url.set("https://github.com/measly-java-learning/torch-runtime")
+            connection.set("scm:git:git://github.com/measly-java-learning/torch-runtime.git")
+            developerConnection.set("scm:git:ssh://git@github.com/measly-java-learning/torch-runtime.git")
+        }
     }
 }
 ```
 
-- [ ] **Step 3: Verify the publication resolves locally, without real credentials**
+- [ ] **Step 4: Verify the publication resolves locally, without real credentials**
 
 Run: `./gradlew :torch-native:publishToMavenLocal`
-Expected: `BUILD SUCCESSFUL`. `signing` is inactive (no `-Prelease`/`-Psnapshot`, so `isRequired = false`), so this publishes unsigned to `~/.m2/repository`.
+Expected: `BUILD SUCCESSFUL`. The plugin only requires signing/Central credentials for the actual `publishAndReleaseToMavenCentral`/`publish` tasks that talk to Sonatype — `publishToMavenLocal` publishes unsigned to `~/.m2/repository` without them.
 
-- [ ] **Step 4: Verify the published coordinate and POM**
+- [ ] **Step 5: Verify the published coordinate and POM**
 
 Run: `find ~/.m2/repository/org/measly/torch-native -type f`
 Expected: files under `~/.m2/repository/org/measly/torch-native/2.12.0-0.36.0/`, including `torch-native-2.12.0-0.36.0.jar`, `torch-native-2.12.0-0.36.0.pom`, `torch-native-2.12.0-0.36.0-javadoc.jar`, `torch-native-2.12.0-0.36.0-sources.jar`.
 
-- [ ] **Step 5: Commit**
+- [ ] **Step 6: Commit**
 
 ```bash
-git add torch-native/build.gradle.kts
-git commit -m "Configure Maven Central publishing for torch-native"
+git add torch-native/build.gradle.kts gradle/libs.versions.toml
+git commit -m "Configure Maven Central publishing for torch-native via com.vanniktech.maven.publish"
 ```
 
 ---
@@ -699,37 +681,33 @@ git commit -m "Add network-free integration test running real inference through 
 
 ### Task 8: CI release workflow
 
-**Prerequisite — outside this plan:** the workflow below runs inside a
-purpose-built container image, `torch-native-builder`, that does not yet
-exist. Provisioning it is out of scope for this plan (it belongs in
-`https://github.com/measly-java-learning/base-docker-images`), but here is
-exactly what it needs to contain, so whoever builds it has a concrete spec:
+This mirrors `djl-iree-engine`'s actual, working `.github/workflows/publish.yml` and `native-build-job.yml` (a sibling org repo, verified from a local checkout), not an independently-designed workflow — same Maven Central publish mechanics (Task 5's `com.vanniktech.maven.publish`, already-provisioned org-level secrets), same `actions/setup-java` version/distribution, and the same pattern for running a native compile step inside a pinned container image: a plain `docker run` against an image referenced from a checked-in pin file, not a job-level `container:` key. `djl-iree-engine`'s own pinned image (`.engine-build-image`, resolving to `ghcr.io/measly-java-learning/engine-build@sha256:...`) is IREE-specific and not reused here — torch-native gets its own image, pinned the same way.
 
-- **Base:** `quay.io/pypa/manylinux_2_28_x86_64` (AlmaLinux 8, glibc 2.28 —
-  see the design doc's "glibc Compatibility" section for why).
-- **JDK 17**, `-devel` variant (needed for `javac`, not just a JRE) —
-  e.g. `dnf install -y java-17-openjdk-devel`. `manylinux_2_28` has no JDK
-  at all; this is the whole reason a custom image is needed rather than the
-  stock `manylinux_2_28` image.
-- Confirm these are present (likely already bundled in `manylinux_2_28`
-  since it's built for compiling Python C-extension wheels, but verify
-  rather than assume): `cmake`, `gcc-c++`, `curl`, `unzip`, `git`. If any
-  are missing from the base image, add them via `dnf install -y`.
-- Tag suggestion: `ghcr.io/measly-java-learning/torch-native-builder:manylinux_2_28-jdk17`
-  (or wherever `base-docker-images` publishes to — update the `container:`
-  reference in Step 1 below to match once the image exists).
+**Prerequisite — outside this plan:** the workflow below runs `build.sh` inside a purpose-built container image, `torch-native-builder`, that does not yet exist. Provisioning it is out of scope for this plan (it belongs in `https://github.com/measly-java-learning/base-docker-images`, mirroring wherever `engine-build` itself is built), but here is exactly what it needs to contain:
 
-Until that image is published, this task's workflow file can be written and
-committed, but the workflow itself will fail at the `container:` pull step
-when it actually runs.
+- **Base:** `quay.io/pypa/manylinux_2_28_x86_64` (AlmaLinux 8, glibc 2.28 — see the design doc's "glibc Compatibility" section for why).
+- **A JDK** — any recent LTS is fine; it's only used inside `build.sh` to run `javac -h` for JNI header generation, never to run Gradle (Gradle runs on the host runner with JDK 17 via `actions/setup-java`, matching `djl-iree-engine`'s split — their own container image actually carries Corretto **8** for exactly this reason).
+- Confirm these are present (likely already bundled in `manylinux_2_28` since it's built for compiling Python C-extension wheels, but verify rather than assume): `cmake`, `gcc-c++`, `curl`, `unzip`, `git`. If any are missing from the base image, add them via `dnf install -y`.
+- Once published, pin it by **digest** (not a floating tag) in a checked-in `.torch-native-builder-image` file at the repo root — same convention as `djl-iree-engine`'s `.engine-build-image` — so Step 1 below has something concrete to resolve. Until that file exists with a real digest, this task's workflow can be written and committed, but will fail at the `docker run` step when it actually runs.
 
 **Files:**
 - Create: `.github/workflows/torch-native-release.yml`
+- Create: `.torch-native-builder-image` (placeholder content until the image above is published — see Step 1)
 
 **Interfaces:**
-- Consumes: `./gradlew :torch-native:build :torch-native:publish` (Tasks 1–5's Gradle wiring), the `torch-native-builder` image described above, and repository secrets `SONATYPE_USERNAME`, `SONATYPE_PASSWORD`, `SIGNING_KEY`, `SIGNING_PASSWORD`.
+- Consumes: the `torch-native-builder` image described above (via `.torch-native-builder-image`), Task 5's `mavenPublishing`/`publishAndReleaseToMavenCentral` wiring, and the org-level secrets `ORG_GRADLE_PROJECT_MAVENCENTRALUSERNAME`, `ORG_GRADLE_PROJECT_MAVENCENTRALPASSWORD`, `ORG_GRADLE_PROJECT_SIGNINGINMEMORYKEY`, `ORG_GRADLE_PROJECT_SIGNINGINMEMORYKEYPASSWORD` (already provisioned at the org level — confirmed present on `djl-iree-engine`'s workflow, nothing new to add here).
 
-- [ ] **Step 1: Write the workflow**
+- [ ] **Step 1: Add the pinned-image reference file**
+
+`.torch-native-builder-image` (repo root):
+
+```
+ghcr.io/measly-java-learning/torch-native-builder@sha256:0000000000000000000000000000000000000000000000000000000000000000
+```
+
+This is a placeholder digest — replace it with the real one once `base-docker-images` publishes the image (`docker inspect --format='{{index .RepoDigests 0}}' <image>` after pulling it gives the exact string to use). The workflow below reads this file rather than hardcoding a tag, matching `djl-iree-engine`'s `.engine-build-image` convention.
+
+- [ ] **Step 2: Write the workflow**
 
 `.github/workflows/torch-native-release.yml`:
 
@@ -750,26 +728,11 @@ on:
 jobs:
   build-and-publish:
     runs-on: ubuntu-latest
-    container:
-      image: ghcr.io/measly-java-learning/torch-native-builder:manylinux_2_28-jdk17
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           submodules: recursive
-
-      - name: Set JAVA_HOME from the image's installed JDK
-        run: |
-          JAVA_HOME="$(dirname "$(dirname "$(readlink -f "$(command -v javac)")")")"
-          echo "JAVA_HOME=$JAVA_HOME" >> "$GITHUB_ENV"
-          echo "$JAVA_HOME/bin" >> "$GITHUB_PATH"
-
-      - name: Verify JAVA_HOME and glibc floor
-        run: |
-          echo "JAVA_HOME=$JAVA_HOME"
-          "$JAVA_HOME/bin/java" -version
-          [ "$(command -v javac)" = "$JAVA_HOME/bin/javac" ]
-          ldd --version | head -1
 
       - name: Resolve libtorch version
         id: version
@@ -782,39 +745,69 @@ jobs:
             echo "libtorchVersion=${TAG%-*}" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Build and test
-        run: ./gradlew :torch-native:build -PlibtorchVersion=${{ steps.version.outputs.libtorchVersion }}
+      - name: Resolve the pinned builder image
+        run: echo "TORCH_NATIVE_BUILDER_IMAGE=$(cat .torch-native-builder-image)" >> "$GITHUB_ENV"
 
-      - name: Publish to Sonatype Central
-        run: ./gradlew :torch-native:publish -PlibtorchVersion=${{ steps.version.outputs.libtorchVersion }} -Prelease
+      # Native compile only — no Gradle/JVM in this container. Matches djl-iree-engine's
+      # native-build-job.yml pattern: docker run against a pinned image, not a job-level
+      # `container:` key, so the surrounding steps stay on the plain host runner.
+      - name: Build libdjl_torch.so inside the pinned builder image
+        run: |
+          docker run --rm \
+            -v ${{ github.workspace }}:/workspace \
+            -w /workspace/torch-native/djl-src/engines/pytorch/pytorch-native \
+            "${TORCH_NATIVE_BUILDER_IMAGE}" \
+            /bin/bash build.sh ${{ steps.version.outputs.libtorchVersion }} cpu cxx11 x86_64
+
+      - name: Verify the glibc floor of the compiled shim
+        run: |
+          docker run --rm \
+            -v ${{ github.workspace }}:/workspace \
+            "${TORCH_NATIVE_BUILDER_IMAGE}" \
+            /bin/bash -c "ldd --version | head -1"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5.6.0
+        with:
+          java-version: "17"
+          distribution: "zulu"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      # buildNativeLib (and its fetchLibtorchZip/extractLibtorchZip dependencies) already ran
+      # inside the container above; exclude them here so Gradle packages/publishes what's
+      # already on disk instead of trying to re-run build.sh outside the container.
+      - name: Build, test, and package
+        run: >-
+          ./gradlew :torch-native:build
+          -x :torch-native:buildNativeLib -x :torch-native:extractLibtorchZip -x :torch-native:fetchLibtorchZip
+          -PlibtorchVersion=${{ steps.version.outputs.libtorchVersion }}
+
+      - name: Publish and release to Maven Central
+        run: >-
+          ./gradlew :torch-native:publishAndReleaseToMavenCentral
+          -x :torch-native:buildNativeLib -x :torch-native:extractLibtorchZip -x :torch-native:fetchLibtorchZip
+          -PlibtorchVersion=${{ steps.version.outputs.libtorchVersion }}
         env:
-          ORG_GRADLE_PROJECT_sonatypeUsername: ${{ secrets.SONATYPE_USERNAME }}
-          ORG_GRADLE_PROJECT_sonatypePassword: ${{ secrets.SONATYPE_PASSWORD }}
-          ORG_GRADLE_PROJECT_signingKey: ${{ secrets.SIGNING_KEY }}
-          ORG_GRADLE_PROJECT_signingPassword: ${{ secrets.SIGNING_PASSWORD }}
+          ORG_GRADLE_PROJECT_mavenCentralUsername: ${{ secrets.ORG_GRADLE_PROJECT_MAVENCENTRALUSERNAME }}
+          ORG_GRADLE_PROJECT_mavenCentralPassword: ${{ secrets.ORG_GRADLE_PROJECT_MAVENCENTRALPASSWORD }}
+          ORG_GRADLE_PROJECT_signingInMemoryKey: ${{ secrets.ORG_GRADLE_PROJECT_SIGNINGINMEMORYKEY }}
+          ORG_GRADLE_PROJECT_signingInMemoryKeyPassword: ${{ secrets.ORG_GRADLE_PROJECT_SIGNINGINMEMORYKEYPASSWORD }}
 ```
 
-- [ ] **Step 2: Verify the workflow YAML is well-formed**
+- [ ] **Step 3: Verify the workflow YAML is well-formed**
 
 Run: `python3 -c "import yaml; yaml.safe_load(open('.github/workflows/torch-native-release.yml'))"`
 Expected: no output, exit code 0 (a YAML parse error would raise and print a traceback).
 
-- [ ] **Step 3: Commit**
+- [ ] **Step 4: Commit**
 
 ```bash
-git add .github/workflows/torch-native-release.yml
-git commit -m "Add CI release workflow for torch-native"
+git add .github/workflows/torch-native-release.yml .torch-native-builder-image
+git commit -m "Add CI release workflow for torch-native, mirroring djl-iree-engine's publish pattern"
 ```
 
-- [ ] **Step 4: Flag the outstanding image dependency**
+- [ ] **Step 5: Flag the outstanding image dependency**
 
-No file changes — tell the user that `.github/workflows/torch-native-release.yml`
-depends on the `torch-native-builder` image spec'd at the top of this task,
-which must be provisioned in `base-docker-images` before this workflow can
-run successfully (alongside the secrets called out in the previous task's
-Step 4). Do not attempt to provision that image yourself — it's a separate
-repository and explicitly out of scope for this plan.
-
-- [ ] **Step 4: Document the required repository secrets**
-
-This step has no file changes — it's a manual action for you (Corey), not something the executing engineer can do: add `SONATYPE_USERNAME`, `SONATYPE_PASSWORD`, `SIGNING_KEY` (ASCII-armored PGP private key), and `SIGNING_PASSWORD` as repository secrets in GitHub before the first tag push. Flag this to the user when this task completes; do not attempt to set secrets programmatically.
+No file changes — tell the user that `.torch-native-builder-image` currently holds a placeholder digest and `.github/workflows/torch-native-release.yml` will fail at the `docker run` step until `torch-native-builder` is actually published in `base-docker-images` and the real digest is filled in. The org-level Maven Central secrets already exist (confirmed via `djl-iree-engine`), so nothing else is outstanding for this task.
