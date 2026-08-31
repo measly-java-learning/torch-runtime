@@ -134,6 +134,8 @@ val generatePytorchProperties by tasks.registering {
     val version = libtorchVersion
     val classifier = nativeClassifier
     outputs.file(outputFile)
+    inputs.property("libtorchVersion", version)
+    inputs.dir(libDir)
     doLast {
         val libraries = libDir.listFiles()!!.map { it.name }.sorted().joinToString(",")
         outputFile.parentFile.mkdirs()
@@ -150,6 +152,7 @@ val generateTorchNativeMetadata by tasks.registering {
     val djlRef = djlVersion
     val classifier = nativeClassifier
     outputs.file(outputFile)
+    inputs.property("libtorchVersion", version)
     doLast {
         // Record the actual glibc of the machine that ran buildNativeLib, not an assumed
         // value — this is 2.28 for the CI container (Task 8) but will reflect whatever a
