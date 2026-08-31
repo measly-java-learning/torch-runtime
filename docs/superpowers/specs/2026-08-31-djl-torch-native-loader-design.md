@@ -22,25 +22,50 @@ DJL release. Waiting for DJL to publish support for a newer libtorch (e.g.
 2.10/2.12) blocks on DJL's schedule. This project wants to track libtorch
 versions independently.
 
-### Key fact this design relies on
+### Key facts this design relies on
 
-`PtEngine`, `JniUtils`, `LibUtils`, and the `PyTorchLibrary` native-method
-declarations all live inside the `pytorch-engine` module itself
-(`ai.djl.pytorch.jni` package), **not** in `pytorch-jni`. `pytorch-engine`
-has no compile-time dependency on `pytorch-jni` — it only needs a
-binary-compatible `libdjl_torch.so` (DJL's own JNI glue library, distinct
-from libtorch itself) at runtime.
+Verified directly against the DJL source at git tag `v0.36.0` (local
+checkout), not from documentation summaries:
 
-Stock `LibUtils.findJniLibrary()` looks for that `.so` in this order:
+- `PtEngine`, `JniUtils`, `LibUtils`, and the `PyTorchLibrary` native-method
+  declarations all live inside the `pytorch-engine` module itself
+  (`ai.djl.pytorch.jni` package), **not** in `pytorch-jni`. `pytorch-engine`
+  has no compile-time dependency on `pytorch-jni` — it only needs a
+  binary-compatible `libdjl_torch.so` (DJL's own JNI glue library, compiled
+  from C++ source that actually lives in a separate module,
+  `engines/pytorch/pytorch-native`) at runtime.
+- `LibUtils.loadLibrary()` calls `Platform.detectPlatform("pytorch")` first.
+  That method scans the **entire classpath** for any `native/lib/pytorch.properties`
+  resource — the same manifest format DJL's own `pytorch-native-cpu-*` jars
+  carry. If one is found that matches the running OS/arch, `Platform`
+  returns it (non-placeholder), and `LibUtils.copyNativeLibraryFromClasspath()`
+  extracts every file the manifest's `libraries=` list names — read as
+  classpath resources at `pytorch/{flavor}/{classifier}/{file}` — into the
+  DJL cache directory (`~/.djl.ai/pytorch/{version}-{flavor}-{classifier}/`).
+  This happens automatically on first engine load, is idempotent (skipped if
+  the cache dir is already populated), and requires no custom Java code.
+- `LibUtils.findJniLibrary()` looks for the JNI glue library at
+  `{cacheDir}/{djlVersion}-libdjl_torch.so` **first**, before any classpath
+  or network fallback. If our JNI file is named `{djlVersion}-libdjl_torch.so`
+  and included in the same manifest `libraries=` list as the libtorch
+  runtime files, it lands in that same extracted directory and this first
+  check succeeds — no separate JNI-specific packaging or download step is
+  ever reached.
+- If no matching `native/lib/pytorch.properties` is found on the classpath,
+  `Platform.detectPlatform` falls back to a placeholder derived from
+  `pytorch-engine`'s own bundled `pytorch-engine.properties` (declaring
+  whichever pytorch version DJL 0.36.0 defaults to — not necessarily ours),
+  and `LibUtils` heads straight for `downloadPyTorch()` against
+  `publish.djl.ai`. **This is why `torch-native` must package a real,
+  matching manifest rather than relying on a pre-populated cache directory
+  alone** — without the manifest, the version DJL computes to look up in
+  the cache won't be the one we built, and a `PYTORCH_VERSION` override
+  would be needed on every consuming application to force the match.
 
-1. A version-keyed cache directory: `~/.djl.ai/pytorch/{version}-{flavor}-{classifier}/`
-2. Classpath resources: `jnilib/{classifier}/{flavor}/libdjl_torch.so`
-3. Falls back to downloading from `https://publish.djl.ai/pytorch/...`
-
-Because step 1/2 are checked before the network fallback, we can satisfy
-`LibUtils` entirely by placing our own build of `libdjl_torch.so` (and the
-libtorch runtime libraries it depends on) where it already looks — **no DJL
-Java code needs to be forked or reimplemented.**
+**Conclusion:** packaging `torch-native`'s jar exactly like DJL's own native
+jars is sufficient. No custom Java loader or installer module is needed —
+100% stock, unmodified DJL code (`Platform`, `LibUtils`, `PtEngine`) handles
+discovery, extraction, and loading.
 
 ---
 
@@ -57,45 +82,56 @@ Java code needs to be forked or reimplemented.**
 ## Module Structure
 
 Replaces the placeholder `api`/`runtime` modules from the original
-`gradle init` scaffold (both unused boilerplate, gutted).
+`gradle init` scaffold (both unused boilerplate, gutted). A single new
+module — no separate runtime/provisioner module is needed, since loading is
+handled entirely by packaging (see "Key facts" above):
 
 ```
-torch-native/          — native build orchestration (not a JVM library)
-torch-provisioner/     — Java module, installs native-build output into
-                          DJL's cache layout
+torch-native/          — native build + jar packaging (published artifact)
 ```
 
 ### `torch-native`
 
-- Vendors DJL's `engines/pytorch/pytorch-engine` native C++ source
-  (`djl_torch`), pinned to the `0.36.0` git ref (git submodule) — matching
-  the `ai.djl.pytorch:pytorch-engine:0.36.0` API this project depends on.
+- Vendors DJL's `engines/pytorch/pytorch-native` module (the actual C++ JNI
+  glue source, `djl_torch`) via a git submodule of the DJL repo pinned to
+  the `v0.36.0` tag — matching the `ai.djl.pytorch:pytorch-engine:0.36.0`
+  API this project depends on. That module's build also reads
+  `PyTorchLibrary.java` from the sibling `pytorch-engine` module (for JNI
+  header generation), so the submodule checkout needs both directories
+  present, as they are in DJL's own repo layout.
 - Target libtorch version is a build parameter (e.g. a Gradle property
   `-PlibtorchVersion=2.12.0`), not hardcoded — see "Multi-Version Support"
   below.
-- Gradle task locates or downloads the target CPU libtorch distribution:
-  - `PYTORCH_LIBRARY_PATH` env var, if set, points at a local libtorch
-    install (skip download).
-  - Otherwise downloads from PyTorch's official release URL:
-    `https://download.pytorch.org/libtorch/cpu/libtorch-shared-with-deps-{version}%2Bcpu.zip`
-- CMake-builds `libdjl_torch.so` against that libtorch, matching its
-  CXX11 ABI setting (must match — mismatches are a common source of
-  hard-to-diagnose link/runtime failures).
-- Output: `build/native-dist/{djlVersion}-{flavor}-{classifier}/`
-  containing `libdjl_torch.so`, `libc10.so`, `libgomp.so` (if bundled),
-  `libtorch_cpu.so`, `libtorch.so`.
-- Also emits `torch-native-metadata.properties`: `libtorchVersion`,
-  `djlEngineGitRef`, `cxx11Abi`, `classifier`. This is the forward-compat
-  anchor described below — not consumed by anything in this milestone,
-  but the contract a future AOTInductor wrapper build will rely on.
+- Build step shells out to DJL's own, already-working
+  `engines/pytorch/pytorch-native/build.sh {libtorchVersion} cpu cxx11 x86_64`
+  script (vendored via the submodule) rather than reimplementing the
+  CMake/download orchestration ourselves. That script downloads the target
+  CPU libtorch distribution from PyTorch's official release URL
+  (`https://download.pytorch.org/libtorch/cpu/libtorch-cxx11-abi-shared-with-deps-{version}%2Bcpu.zip`),
+  generates JNI headers from `PyTorchLibrary.java`, and CMake-builds
+  `libdjl_torch.so` against it with the matching CXX11 ABI.
+- Packaging step assembles a jar laid out exactly like DJL's own
+  `pytorch-native-cpu-*` jars:
+  - `native/lib/pytorch.properties` — manifest with `version`, `flavor`,
+    `classifier`, and `libraries=` (comma-separated filenames).
+  - `pytorch/cpu/linux-x86_64/` — containing `libc10.so`, `libgomp.so` (if
+    bundled by the libtorch distribution), `libtorch_cpu.so`, `libtorch.so`,
+    and our JNI glue renamed to `{djlVersion}-libdjl_torch.so` (e.g.
+    `0.36.0-libdjl_torch.so`) — all listed in the manifest's `libraries=`.
+- Also emits `torch-native-metadata.properties` (a separate resource, not
+  part of DJL's own manifest format): `libtorchVersion`, `djlEngineGitRef`,
+  `cxx11Abi`, `classifier`. This is the forward-compat anchor described
+  below — not consumed by anything in this milestone, but the contract a
+  future AOTInductor wrapper build will rely on.
 - Published to Maven Central as `org.measly:torch-native`, using DJL's own
   `pytorch-jni` versioning scheme: `{libtorchVersion}-{djlVersion}` (e.g.
-  `2.12.0-0.36.0`), with a platform classifier per DJL's own convention.
-  `org.measly` is already an established group for this project's other
-  DJL-engine builds. `torch-provisioner` — and CI — resolve this as a
-  normal dependency rather than requiring a local native build on every
-  machine. A local build remains available for development and for
-  producing new versions to publish.
+  `2.12.0-0.36.0`), with a platform classifier per DJL's own convention
+  (`linux-x86_64`). `org.measly` is already an established group for this
+  project's other DJL-engine builds. Consuming applications add it as a
+  normal runtime dependency alongside `ai.djl:api` and
+  `ai.djl.pytorch:pytorch-engine` — no other wiring required. A local build
+  remains available for development and for producing new versions to
+  publish.
 
 ---
 
@@ -116,46 +152,35 @@ change each time:
   repo.
 - A consuming application selects its libtorch version the same way it
   selects any other dependency version: by pinning the `torch-native`
-  coordinate it depends on. `torch-provisioner` has no version-selection
-  logic of its own — it installs whatever `torch-native` artifact is on
-  its classpath.
+  coordinate it depends on. There is no separate version-selection
+  component — DJL's own classpath scan picks up whatever `torch-native`
+  jar is present.
 - The DJL git ref (`djlVersion`, currently `0.36.0`) and the libtorch
   version bump independently of each other. A libtorch bump alone does
   not require re-vendoring the DJL C++ source, only rebuilding
   `libdjl_torch.so` against the new libtorch and republishing under the
   new coordinate.
 
-### `torch-provisioner` (Java)
-
-- Depends only on `ai.djl:api` and `ai.djl.pytorch:pytorch-engine`.
-- `TorchProvisioner.ensureInstalled()`:
-  - Resolves the published `torch-native` artifact (or a local build
-    output directory, for development) and copies its contents into DJL's
-    real cache path (`~/.djl.ai/pytorch/{version}-{flavor}-{classifier}/`),
-    matching the exact layout stock `LibUtils` scans for.
-  - Idempotent: if the target cache dir already contains a matching
-    version, does nothing.
-  - Must be called explicitly by the application before the first
-    `Engine.getEngine("PyTorch")` call. This is a deliberate on-disk
-    contract with DJL rather than a hook into DJL internals — it keeps
-    `torch-provisioner` decoupled from DJL's class-loading order.
-- Exposes the resolved metadata (version, classifier, install dir) via a
-  small accessor, for the future AOT loader to consume.
-
 ---
 
 ## Data Flow
 
 1. **Build time**: `torch-native` compiles `libdjl_torch.so` for the pinned
-   libtorch version/classifier; writes output + metadata to its build dir,
-   and is published to Maven Central as its own versioned, classified
-   artifact.
-2. **App/test startup**: `torch-provisioner` resolves the published
-   `torch-native` artifact (or a local build during development) and
-   populates DJL's cache dir if not already present for this version.
-3. **Runtime**: application calls `Engine.getEngine("PyTorch")`. Stock
-   `LibUtils` scans the cache dir, finds everything, loads native libraries
-   in DJL's built-in order, never touches the network.
+   libtorch version/classifier (via DJL's own `build.sh`), assembles the
+   `native/lib/pytorch.properties` + `pytorch/cpu/linux-x86_64/` jar layout,
+   writes `torch-native-metadata.properties`, and is published to Maven
+   Central as its own versioned, classified artifact.
+2. **App startup, first `Engine.getEngine("PyTorch")` call**: stock
+   `Platform.detectPlatform("pytorch")` finds `torch-native`'s bundled
+   manifest on the classpath and returns it as a non-placeholder match.
+   Stock `LibUtils.copyNativeLibraryFromClasspath()` extracts every file the
+   manifest lists into `~/.djl.ai/pytorch/{version}-cpu-linux-x86_64/`.
+3. **Runtime**: `LibUtils.findJniLibrary()`'s first check
+   (`{cacheDir}/{djlVersion}-libdjl_torch.so`) succeeds immediately since
+   that file was extracted alongside the libtorch runtime libs in step 2.
+   Native libraries load in DJL's built-in order. No network call is made
+   on any run after the first (and none at all if the cache dir is
+   pre-warmed).
 4. **(Future, out of scope)**: an AOTInductor wrapper reads
    `torch-native-metadata.properties` to confirm the libtorch already
    resident in the process matches what it was compiled against, before
@@ -175,48 +200,51 @@ placeholder in the artifact contract only.
 
 When DJL ships official support for the target libtorch version (through
 its own `pytorch-jni`/`pytorch-native-cpu` releases, anticipated around
-libtorch 2.10–2.12), `torch-native` and `torch-provisioner` can be dropped
-in favor of the stock DJL dependency, with no changes needed elsewhere —
-the application only ever talks to DJL's own `PtEngine`/`Criteria`/
-`Predictor` API.
+libtorch 2.10–2.12), `torch-native` can be dropped in favor of the stock
+DJL dependency, with no changes needed elsewhere — the application only
+ever talks to DJL's own `PtEngine`/`Criteria`/`Predictor` API and never
+imports anything from this project's packages.
 
 ---
 
 ## Error Handling
 
-- If DJL's cache directory already contains a *different* version than
-  what `torch-native` produced, `TorchProvisioner.ensureInstalled()` fails
-  fast with a clear error rather than silently leaving a stale or mixed
-  install in place.
-- If `PYTORCH_LIBRARY_PATH` is already set in the environment,
-  `torch-provisioner` does not overwrite or fight DJL's own precedence for
-  it — installing into the cache dir becomes a no-op fallback in that case.
+- If `torch-native`'s manifest (`native/lib/pytorch.properties`) doesn't
+  match the running OS/arch, `Platform.detectPlatform` simply won't select
+  it (stock DJL behavior — logged as "Ignore mismatching platform from:
+  ..."), and DJL falls back to its own download path. Since this project
+  targets Linux x86_64 only, this is a build-time concern (get the
+  classifier right), not a runtime one.
+- If two versions of `torch-native` end up on the same classpath (e.g. a
+  transitive dependency conflict), `Platform.detectPlatform` picks one
+  deterministically (stock DJL tie-breaking logic, preferring non-placeholder
+  matches); avoid this by keeping `torch-native` a direct, explicitly
+  version-pinned dependency rather than letting it resolve transitively.
 
 ---
 
 ## Testing
 
 - `torch-native`: a smoke test that loads the built `libdjl_torch.so` via
-  `PtEngine.newInstance()` (from `pytorch-engine`) to confirm ABI
-  compatibility with the compiled glue library.
-- `torch-provisioner`: unit tests pinning the exact expected cache-path
-  convention read from DJL's source as of a specific `pytorch-engine`
-  version. This is the highest-drift-risk assumption in the whole design,
-  since it relies on DJL's private on-disk layout rather than a published
-  contract — bumping the `pytorch-engine` dependency version requires
-  re-verifying this convention against DJL's current `LibUtils` source
-  before upgrading.
-- Integration test: run `TorchProvisioner.ensureInstalled()`, then load a
-  trivial TorchScript model through DJL's `Criteria`/`Predictor` API in an
-  environment with outbound network disabled, and confirm inference
-  succeeds without any network call being attempted.
+  `PtEngine.newInstance()` (from `pytorch-engine`, added as a test-scoped
+  dependency) after packaging, to confirm ABI compatibility with the
+  compiled glue library and that the manifest/layout is actually
+  discovered and extracted by stock DJL code — not just that the files
+  exist on disk.
+- Integration test: load a trivial TorchScript model through DJL's
+  `Criteria`/`Predictor` API in an environment with outbound network
+  disabled, with only `ai.djl:api`, `ai.djl.pytorch:pytorch-engine`, and
+  the locally-built `torch-native` jar on the classpath, and confirm
+  inference succeeds without any network call being attempted. This is the
+  primary end-to-end proof that the classpath-manifest mechanism works
+  without any custom runtime code.
 
 ---
 
 ## Resolved Decisions
 
-- `torch-native`'s vendored C++ source is pinned to the DJL `0.36.0` git
-  ref, matching the `ai.djl.pytorch:pytorch-engine:0.36.0` API this
+- `torch-native`'s vendored C++ source is pinned to the DJL `v0.36.0` git
+  tag, matching the `ai.djl.pytorch:pytorch-engine:0.36.0` API this
   project depends on.
 - Initial target libtorch version: `2.12.0`. First published coordinate
   is `org.measly:torch-native:2.12.0-0.36.0`.
@@ -224,6 +252,9 @@ the application only ever talks to DJL's own `PtEngine`/`Criteria`/
   triggered through CI, not run and pushed manually. Per "Multi-Version
   Support" above, each libtorch version is its own build/publish — CI
   does not need to produce every supported version in one run.
+- No active runtime installer/provisioner module: packaging `torch-native`'s
+  jar to match DJL's own native-jar resource layout is sufficient for
+  stock DJL code to discover, extract, and load everything automatically.
 
 ## Follow-ups (not blocking this milestone)
 
